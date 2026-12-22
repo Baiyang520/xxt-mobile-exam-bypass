@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.2)
+// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.3)
 // @namespace    http://tampermonkey.net/
-// @version      4.2
-// @description  整合反调试+验证码回调+JSBridge Hook+版本绕过+绕过输入法检测，自动抓取参数生成手机端 task-exam 网址，带可拖动悬浮球 UI
+// @version      4.3
+// @description  真实端侧签名（RSA-1024/SHA-256）+ SSO 获取 cid/sc + Android 7.0.6 schild UA，整合反调试+验证码回调+JSBridge Hook+版本绕过+输入法检测绕过
 // @author       Baiyang521
 // @match        *://*.chaoxing.com/*
 // @match        *://*.xuexi365.com/*
@@ -46,7 +46,9 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
+// @connect      sso.chaoxing.com
 // ==/UserScript==
 
 (function () {
@@ -93,6 +95,24 @@
         versionWaiting: false,
         proctorWaiting: false,
         antiDebugEnabled: false,
+        spoofUa: PAGE_WIN.__CX_SPOOF_UA__ || '',
+        deviceId: PAGE_WIN.__CX_DEVICE_UNIQUE_ID__ || null,
+        clientId: null,
+        cxcid: null,
+        sc: null,
+        credsT: null,
+        credsReady: false,
+        credsFetching: false,
+        credsPromise: null,
+        credsError: null,
+        credsGeneration: 0,
+        ssoFetchedAt: 0,
+        credsRetryAfter: 0,
+        lastParamToken: '',
+        lastSignToken: '',
+        lastSignAt: 0,
+        lastSignError: '',
+        signCount: 0,
         logs: [],
     };
 
@@ -133,41 +153,967 @@
                     inputMethodBypassed: runtime.inputMethodBypassed,
                     versionBypassed: runtime.versionBypassed,
                     proctoringBypassed: runtime.proctoringBypassed,
+                    credsReady: runtime.credsReady,
+                    credsFetching: runtime.credsFetching,
+                    credsError: runtime.credsError,
+                    cxcid: runtime.cxcid,
+                    sc: runtime.sc,
+                    ssoFetchedAt: runtime.ssoFetchedAt,
+                    signCount: runtime.signCount,
+                    lastSignAt: runtime.lastSignAt,
+                    lastSignError: runtime.lastSignError,
+                    lastParamToken: runtime.lastParamToken,
+                    lastSignToken: runtime.lastSignToken,
                 }
             }, '*');
         } catch (_) {}
     }
 
+    function escapeHtml(value) {
+        return String(value == null ? '' : value).replace(/[&<>"']/g, function (ch) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch];
+        });
+    }
+
+    // ============================================================
+    // 0.1 端侧签名与 SSO 加密原语（RSA-1024 / PKCS#1 v1.5 / SHA-256 / MD5）
+    // ============================================================
+    const CX_SSO_URL = 'https://sso.chaoxing.com/apis/login/userLogin4Uname.do?_from=passport';
+    const CX_APP_PRIV_N_HEX = 'a2894fc63143c3781cfb111092b4ea4e3e8adb7ac3209b34450de4434d517d17143fffb14c2f335d957c4f40373f50336acb86dc054cce96fd3289cde195db3636fba1c62b792cbd1f5c6376c47279b82110d0cc308efacae1ab49fa1d151776b8e9f12548988a30cd344fbec438882adfc77bcec845cce0d9fa461e1294c28b';
+    const CX_APP_PRIV_D_HEX = '7411dcbf2b153a34bf7567a54f2f1517d53ff22683cbf829e69a5a04d9e5349053acb45b178da97fce2d9ca6be0d5fa7a83f39ca4b9aa2f95e4d45ed99881ba73f84a237a599be4c182f85c2641125b2d756dffa9d578156b4282d06aa5a71f39a9bd753f9dd2adab0389db6e95ce5a120260a7da0411be0bc20f6467d9461d1';
+    const CX_RSA_PRIV_N = BigInt('0x' + CX_APP_PRIV_N_HEX);
+    const CX_RSA_PRIV_D = BigInt('0x' + CX_APP_PRIV_D_HEX);
+    const CX_SSO_PUB_N_HEX = 'bbf5df0eb748426f1c522120bac7c482c1306ca454b394b28725462aa0536ed534916b0e2111890e9ef11a2f5572a3157a1d7703af3c18bda15969968f40f1677c21d9cb9750c3172689f8121ea4bea0a5f0e3462ce1c548aa753977dd12ec459245d060957e3cf6396a55a35c412903c764d8982f836c0abd155fc1534f4849';
+    const CX_SSO_PUB_N = BigInt('0x' + CX_SSO_PUB_N_HEX);
+    const CX_SSO_PUB_E = BigInt(65537);
+    const CX_SHA256_K = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+    ];
+    const CX_B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+    function utf8Encode(str) {
+        str = String(str);
+        try {
+            if (typeof TextEncoder !== 'undefined') return new TextEncoder().encode(str);
+            if (PAGE_WIN.TextEncoder) return new PAGE_WIN.TextEncoder().encode(str);
+        } catch (_) {}
+        const out = [];
+        for (let i = 0; i < str.length; i++) {
+            let code = str.charCodeAt(i);
+            if (code >= 0xD800 && code <= 0xDBFF && i + 1 < str.length) {
+                const next = str.charCodeAt(i + 1);
+                if (next >= 0xDC00 && next <= 0xDFFF) {
+                    code = 0x10000 + ((code - 0xD800) << 10) + (next - 0xDC00);
+                    i++;
+                }
+            }
+            if (code < 0x80) {
+                out.push(code);
+            } else if (code < 0x800) {
+                out.push(0xC0 | (code >> 6), 0x80 | (code & 0x3F));
+            } else if (code < 0x10000) {
+                out.push(0xE0 | (code >> 12), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+            } else {
+                out.push(0xF0 | (code >> 18), 0x80 | ((code >> 12) & 0x3F), 0x80 | ((code >> 6) & 0x3F), 0x80 | (code & 0x3F));
+            }
+        }
+        return new Uint8Array(out);
+    }
+
+    function utf8Decode(bytes) {
+        bytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+        try {
+            if (typeof TextDecoder !== 'undefined') return new TextDecoder('utf-8').decode(bytes);
+            if (PAGE_WIN.TextDecoder) return new PAGE_WIN.TextDecoder('utf-8').decode(bytes);
+        } catch (_) {}
+        let out = '';
+        for (let i = 0; i < bytes.length;) {
+            const b = bytes[i++];
+            let code;
+            if (b < 0x80) {
+                code = b;
+            } else if ((b & 0xE0) === 0xC0) {
+                code = ((b & 0x1F) << 6) | (bytes[i++] & 0x3F);
+            } else if ((b & 0xF0) === 0xE0) {
+                code = ((b & 0x0F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
+            } else {
+                code = ((b & 0x07) << 18) | ((bytes[i++] & 0x3F) << 12) | ((bytes[i++] & 0x3F) << 6) | (bytes[i++] & 0x3F);
+            }
+            if (code > 0xFFFF) {
+                code -= 0x10000;
+                out += String.fromCharCode(0xD800 + (code >> 10), 0xDC00 + (code & 0x3FF));
+            } else {
+                out += String.fromCharCode(code);
+            }
+        }
+        return out;
+    }
+
+    function b64encode(bytes) {
+        const chars = CX_B64_CHARS;
+        let out = '';
+        let i = 0;
+        for (; i + 2 < bytes.length; i += 3) {
+            const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+            out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63] + chars[(n >> 6) & 63] + chars[n & 63];
+        }
+        if (i < bytes.length) {
+            const rem = bytes.length - i;
+            const n = (bytes[i] << 16) | ((rem > 1 ? bytes[i + 1] : 0) << 8);
+            out += chars[(n >> 18) & 63] + chars[(n >> 12) & 63];
+            out += rem > 1 ? chars[(n >> 6) & 63] : '=';
+            out += '=';
+        }
+        return out;
+    }
+
+    function b64decode(str) {
+        const chars = CX_B64_CHARS;
+        str = String(str || '').replace(/\s+/g, '').replace(/-/g, '+').replace(/_/g, '/');
+        while (str.length % 4) str += '=';
+        const bytes = [];
+        for (let i = 0; i < str.length; i += 4) {
+            const c0 = chars.indexOf(str[i]);
+            const c1 = chars.indexOf(str[i + 1]);
+            const c2 = str[i + 2] === '=' ? -1 : chars.indexOf(str[i + 2]);
+            const c3 = str[i + 3] === '=' ? -1 : chars.indexOf(str[i + 3]);
+            if (c0 < 0 || c1 < 0) continue;
+            bytes.push((c0 << 2) | (c1 >> 4));
+            if (c2 >= 0) bytes.push(((c1 & 15) << 4) | (c2 >> 2));
+            if (c2 >= 0 && c3 >= 0) bytes.push(((c2 & 3) << 6) | c3);
+        }
+        return new Uint8Array(bytes);
+    }
+    function md5bytes(bytes) {
+        function rl(x, c) { return (x << c) | (x >>> (32 - c)); }
+        function au(x, y) { return (x + y) >>> 0; }
+        function cmn(q, a, b, x, s, t) { return au(rl(au(au(a, q), au(x, t)), s), b); }
+        function ff(a, b, c, d, x, s, t) { return cmn((b & c) | ((~b) & d), a, b, x, s, t); }
+        function gg(a, b, c, d, x, s, t) { return cmn((b & d) | (c & (~d)), a, b, x, s, t); }
+        function hh(a, b, c, d, x, s, t) { return cmn(b ^ c ^ d, a, b, x, s, t); }
+        function ii(a, b, c, d, x, s, t) { return cmn(c ^ (b | (~d)), a, b, x, s, t); }
+        const len = bytes.length;
+        const bitLen = len * 8;
+        const paddedLen = (((len + 8) >> 6) + 1) << 6;
+        const m = new Uint8Array(paddedLen);
+        m.set(bytes);
+        m[len] = 0x80;
+        const hi = Math.floor(bitLen / 0x100000000);
+        const lo = bitLen >>> 0;
+        m[paddedLen - 8] = lo & 255;
+        m[paddedLen - 7] = (lo >>> 8) & 255;
+        m[paddedLen - 6] = (lo >>> 16) & 255;
+        m[paddedLen - 5] = (lo >>> 24) & 255;
+        m[paddedLen - 4] = hi & 255;
+        m[paddedLen - 3] = (hi >>> 8) & 255;
+        m[paddedLen - 2] = (hi >>> 16) & 255;
+        m[paddedLen - 1] = (hi >>> 24) & 255;
+        let a0 = 0x67452301, b0 = 0xefcdab89, c0 = 0x98badcfe, d0 = 0x10325476;
+        const X = new Int32Array(16);
+        for (let off = 0; off < paddedLen; off += 64) {
+            for (let i = 0; i < 16; i++) {
+                X[i] = (m[off + i * 4]) | (m[off + i * 4 + 1] << 8) | (m[off + i * 4 + 2] << 16) | (m[off + i * 4 + 3] << 24);
+            }
+            let a = a0, b = b0, c = c0, d = d0;
+            a = ff(a, b, c, d, X[0], 7, -680876936); d = ff(d, a, b, c, X[1], 12, -389564586); c = ff(c, d, a, b, X[2], 17, 606105819); b = ff(b, c, d, a, X[3], 22, -1044525330);
+            a = ff(a, b, c, d, X[4], 7, -176418897); d = ff(d, a, b, c, X[5], 12, 1200080426); c = ff(c, d, a, b, X[6], 17, -1473231341); b = ff(b, c, d, a, X[7], 22, -45705983);
+            a = ff(a, b, c, d, X[8], 7, 1770035416); d = ff(d, a, b, c, X[9], 12, -1958414417); c = ff(c, d, a, b, X[10], 17, -42063); b = ff(b, c, d, a, X[11], 22, -1990404162);
+            a = ff(a, b, c, d, X[12], 7, 1804603682); d = ff(d, a, b, c, X[13], 12, -40341101); c = ff(c, d, a, b, X[14], 17, -1502002290); b = ff(b, c, d, a, X[15], 22, 1236535329);
+            a = gg(a, b, c, d, X[1], 5, -165796510); d = gg(d, a, b, c, X[6], 9, -1069501632); c = gg(c, d, a, b, X[11], 14, 643717713); b = gg(b, c, d, a, X[0], 20, -373897302);
+            a = gg(a, b, c, d, X[5], 5, -701558691); d = gg(d, a, b, c, X[10], 9, 38016083); c = gg(c, d, a, b, X[15], 14, -660478335); b = gg(b, c, d, a, X[4], 20, -405537848);
+            a = gg(a, b, c, d, X[9], 5, 568446438); d = gg(d, a, b, c, X[14], 9, -1019803690); c = gg(c, d, a, b, X[3], 14, -187363961); b = gg(b, c, d, a, X[8], 20, 1163531501);
+            a = gg(a, b, c, d, X[13], 5, -1444681467); d = gg(d, a, b, c, X[2], 9, -51403784); c = gg(c, d, a, b, X[7], 14, 1735328473); b = gg(b, c, d, a, X[12], 20, -1926607734);
+            a = hh(a, b, c, d, X[5], 4, -378558); d = hh(d, a, b, c, X[8], 11, -2022574463); c = hh(c, d, a, b, X[11], 16, 1839030562); b = hh(b, c, d, a, X[14], 23, -35309556);
+            a = hh(a, b, c, d, X[1], 4, -1530992060); d = hh(d, a, b, c, X[4], 11, 1272893353); c = hh(c, d, a, b, X[7], 16, -155497632); b = hh(b, c, d, a, X[10], 23, -1094730640);
+            a = hh(a, b, c, d, X[13], 4, 681279174); d = hh(d, a, b, c, X[0], 11, -358537222); c = hh(c, d, a, b, X[3], 16, -722521979); b = hh(b, c, d, a, X[6], 23, 76029189);
+            a = hh(a, b, c, d, X[9], 4, -640364487); d = hh(d, a, b, c, X[12], 11, -421815835); c = hh(c, d, a, b, X[15], 16, 530742520); b = hh(b, c, d, a, X[2], 23, -995338651);
+            a = ii(a, b, c, d, X[0], 6, -198630844); d = ii(d, a, b, c, X[7], 10, 1126891415); c = ii(c, d, a, b, X[14], 15, -1416354905); b = ii(b, c, d, a, X[5], 21, -57434055);
+            a = ii(a, b, c, d, X[12], 6, 1700485571); d = ii(d, a, b, c, X[3], 10, -1894986606); c = ii(c, d, a, b, X[10], 15, -1051523); b = ii(b, c, d, a, X[1], 21, -2054922799);
+            a = ii(a, b, c, d, X[8], 6, 1873313359); d = ii(d, a, b, c, X[15], 10, -30611744); c = ii(c, d, a, b, X[6], 15, -1560198380); b = ii(b, c, d, a, X[13], 21, 1309151649);
+            a = ii(a, b, c, d, X[4], 6, -145523070); d = ii(d, a, b, c, X[11], 10, -1120210379); c = ii(c, d, a, b, X[2], 15, 718787259); b = ii(b, c, d, a, X[9], 21, -343485551);
+            a0 = au(a0, a); b0 = au(b0, b); c0 = au(c0, c); d0 = au(d0, d);
+        }
+        function toLE(v) { return [v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]; }
+        const out = toLE(a0).concat(toLE(b0), toLE(c0), toLE(d0));
+        return out.map(x => x.toString(16).padStart(2, '0')).join('');
+    }
+
+    function md5(str) {
+        return md5bytes(utf8Encode(str));
+    }
+    function sha256Bytes(bytes) {
+        const K = CX_SHA256_K;
+        function rotr(x, c) { return ((x >>> c) | (x << (32 - c))) >>> 0; }
+        const H = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19].map(v => v >>> 0);
+        const len = bytes.length;
+        const bitLen = len * 8;
+        const paddedLen = (((len + 9) + 63) >> 6) << 6;
+        const m = new Uint8Array(paddedLen);
+        m.set(bytes);
+        m[len] = 0x80;
+        const hi = Math.floor(bitLen / 0x100000000);
+        const lo = bitLen >>> 0;
+        m[paddedLen - 8] = (hi >>> 24) & 255;
+        m[paddedLen - 7] = (hi >>> 16) & 255;
+        m[paddedLen - 6] = (hi >>> 8) & 255;
+        m[paddedLen - 5] = hi & 255;
+        m[paddedLen - 4] = (lo >>> 24) & 255;
+        m[paddedLen - 3] = (lo >>> 16) & 255;
+        m[paddedLen - 2] = (lo >>> 8) & 255;
+        m[paddedLen - 1] = lo & 255;
+        const W = new Uint32Array(64);
+        for (let off = 0; off < paddedLen; off += 64) {
+            for (let i = 0; i < 16; i++) {
+                W[i] = ((m[off + i * 4] << 24) | (m[off + i * 4 + 1] << 16) | (m[off + i * 4 + 2] << 8) | m[off + i * 4 + 3]) >>> 0;
+            }
+            for (let i = 16; i < 64; i++) {
+                const s0 = (rotr(W[i - 15], 7) ^ rotr(W[i - 15], 18) ^ (W[i - 15] >>> 3)) >>> 0;
+                const s1 = (rotr(W[i - 2], 17) ^ rotr(W[i - 2], 19) ^ (W[i - 2] >>> 10)) >>> 0;
+                W[i] = (W[i - 16] + s0 + W[i - 7] + s1) >>> 0;
+            }
+            let a = H[0], b = H[1], c = H[2], d = H[3], e = H[4], f = H[5], g = H[6], h = H[7];
+            for (let i = 0; i < 64; i++) {
+                const S1 = (rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25)) >>> 0;
+                const ch = ((e & f) ^ ((~e) & g)) >>> 0;
+                const t1 = (h + S1 + ch + K[i] + W[i]) >>> 0;
+                const S0 = (rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22)) >>> 0;
+                const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+                const t2 = (S0 + maj) >>> 0;
+                h = g; g = f; f = e; e = (d + t1) >>> 0; d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+            }
+            H[0] = (H[0] + a) >>> 0; H[1] = (H[1] + b) >>> 0; H[2] = (H[2] + c) >>> 0; H[3] = (H[3] + d) >>> 0;
+            H[4] = (H[4] + e) >>> 0; H[5] = (H[5] + f) >>> 0; H[6] = (H[6] + g) >>> 0; H[7] = (H[7] + h) >>> 0;
+        }
+        const out = new Uint8Array(32);
+        for (let i = 0; i < 8; i++) {
+            out[i * 4] = (H[i] >>> 24) & 255;
+            out[i * 4 + 1] = (H[i] >>> 16) & 255;
+            out[i * 4 + 2] = (H[i] >>> 8) & 255;
+            out[i * 4 + 3] = H[i] & 255;
+        }
+        return out;
+    }
+
+    function bytesToBigInt(bytes) {
+        let hex = '';
+        for (let i = 0; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+        return BigInt('0x' + (hex || '0'));
+    }
+
+    function bigIntToBytes(n, len) {
+        let hex = n.toString(16);
+        if (hex.length % 2) hex = '0' + hex;
+        const raw = new Uint8Array(hex.length / 2);
+        for (let i = 0; i < raw.length; i++) raw[i] = parseInt(hex.substr(i * 2, 2), 16);
+        if (!len) return raw;
+        if (raw.length === len) return raw;
+        if (raw.length < len) {
+            const padded = new Uint8Array(len);
+            padded.set(raw, len - raw.length);
+            return padded;
+        }
+        return raw.slice(raw.length - len);
+    }
+
+    function modPow(base, exp, mod) {
+        let result = BigInt(1);
+        base %= mod;
+        while (exp > BigInt(0)) {
+            if (exp & BigInt(1)) result = (result * base) % mod;
+            base = (base * base) % mod;
+            exp >>= BigInt(1);
+        }
+        return result;
+    }
+
+    function compareKeyBytes(a, b) {
+        const ab = utf8Encode(a);
+        const bb = utf8Encode(b);
+        const n = Math.min(ab.length, bb.length);
+        for (let i = 0; i < n; i++) {
+            if (ab[i] !== bb[i]) return ab[i] - bb[i];
+        }
+        return ab.length - bb.length;
+    }
+
+    function sortedKeys(obj) {
+        return Object.keys(obj).sort(compareKeyBytes);
+    }
+
+    function formatG17(num) {
+        if (!isFinite(num)) return String(num);
+        if (num === 0) return '0';
+        const neg = num < 0;
+        num = Math.abs(num);
+        const es = num.toExponential(16);
+        const parts = es.split('e');
+        const mant = parts[0];
+        const X = parseInt(parts[1], 10);
+        let res;
+        if (X < -4 || X >= 17) {
+            let m = mant;
+            if (m.indexOf('.') !== -1) {
+                m = m.replace(/0+$/, '');
+                if (m.endsWith('.')) m = m.slice(0, -1);
+            }
+            res = m + 'e' + (X < 0 ? '-' : '+') + Math.abs(X).toString().padStart(2, '0');
+        } else {
+            let fixed = num.toFixed(16 - X);
+            if (fixed.indexOf('.') !== -1) {
+                fixed = fixed.replace(/0+$/, '');
+                if (fixed.endsWith('.')) fixed = fixed.slice(0, -1);
+            }
+            res = fixed;
+        }
+        if (res.indexOf('.') === -1 && res.indexOf('e') === -1) res += '.0';
+        return (neg ? '-' : '') + res;
+    }
+
+    function asString(value) {
+        if (value === null || value === undefined) return '';
+        if (typeof value === 'string') return value;
+        if (typeof value === 'boolean') return value ? 'true' : 'false';
+        if (typeof value === 'number') {
+            if (Number.isInteger(value)) return String(value);
+            return formatG17(value);
+        }
+        return String(value);
+    }
+
+    function plainString(value) {
+        if (value === null || value === undefined) return '';
+        if (typeof value === 'string') return value;
+        if (typeof value === 'boolean') return value ? 'true' : 'false';
+        if (typeof value === 'number') return String(value);
+        return String(value);
+    }
+
+    function assertFlatSignatureData(dataObj) {
+        const keys = Object.keys(dataObj);
+        for (let i = 0; i < keys.length; i++) {
+            const value = dataObj[keys[i]];
+            if (value !== null && typeof value === 'object') {
+                throw new Error('签名数据包含嵌套对象/数组: ' + keys[i]);
+            }
+        }
+    }
+    function webRequestSign(dataObj, n, d) {
+        const mod = n || CX_RSA_PRIV_N;
+        const exp = d || CX_RSA_PRIV_D;
+        const keys = sortedKeys(dataObj);
+        let plain = '';
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            plain += k + asString(dataObj[k]);
+        }
+        const hash = sha256Bytes(utf8Encode(plain));
+        const digestInfo = [0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20];
+        const T = new Uint8Array(digestInfo.length + hash.length);
+        T.set(digestInfo, 0);
+        T.set(hash, digestInfo.length);
+        const kLen = 128;
+        const EM = new Uint8Array(kLen);
+        EM[0] = 0x00;
+        EM[1] = 0x01;
+        const psLen = kLen - T.length - 3;
+        for (let i = 0; i < psLen; i++) EM[2 + i] = 0xff;
+        EM[2 + psLen] = 0x00;
+        EM.set(T, 3 + psLen);
+        const signature = modPow(bytesToBigInt(EM), exp, mod);
+        return b64encode(bigIntToBytes(signature, kLen));
+    }
+
+    function cxRandomBytes(len) {
+        const out = new Uint8Array(len);
+        let cryptoObj = null;
+        try {
+            cryptoObj = PAGE_WIN.crypto || (typeof crypto !== 'undefined' ? crypto : null);
+        } catch (_) {}
+        if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+            try {
+                cryptoObj.getRandomValues(out);
+                return out;
+            } catch (_) {}
+        }
+        for (let i = 0; i < len; i++) out[i] = Math.floor(Math.random() * 256);
+        return out;
+    }
+
+    function rsaPublicEncrypt(plainText, n, e) {
+        const mod = n || CX_SSO_PUB_N;
+        const exp = e || CX_SSO_PUB_E;
+        const data = utf8Encode(plainText);
+        const kLen = 128;
+        const maxChunk = kLen - 11;
+        const blocks = Math.max(1, Math.ceil(data.length / maxChunk));
+        const out = new Uint8Array(blocks * kLen);
+        for (let block = 0; block < blocks; block++) {
+            const off = block * maxChunk;
+            const chunk = data.slice(off, Math.min(off + maxChunk, data.length));
+            const em = new Uint8Array(kLen);
+            em[0] = 0x00;
+            em[1] = 0x02;
+            const psLen = kLen - chunk.length - 3;
+            const ps = cxRandomBytes(psLen);
+            for (let i = 0; i < psLen; i++) {
+                let b = ps[i];
+                while (b === 0) {
+                    b = cxRandomBytes(1)[0];
+                }
+                em[2 + i] = b;
+            }
+            em[2 + psLen] = 0x00;
+            em.set(chunk, 3 + psLen);
+            const c = modPow(bytesToBigInt(em), exp, mod);
+            out.set(bigIntToBytes(c, kLen), block * kLen);
+        }
+        return b64encode(out);
+    }
+
+    function rsaPublicRecover(b64Text, n, e) {
+        const mod = n || CX_SSO_PUB_N;
+        const exp = e || CX_SSO_PUB_E;
+        const raw = b64decode(b64Text);
+        if (!raw.length) throw new Error('clientId 为空');
+        const kLen = 128;
+        let text = '';
+        for (let off = 0; off < raw.length; off += kLen) {
+            const block = raw.slice(off, Math.min(off + kLen, raw.length));
+            if (block.length !== kLen) throw new Error('clientId RSA 块长度异常: ' + block.length);
+            const m = modPow(bytesToBigInt(block), exp, mod);
+            const em = bigIntToBytes(m, kLen);
+            if (em[0] !== 0x00 || (em[1] !== 0x01 && em[1] !== 0x02)) {
+                throw new Error('clientId RSA 填充头无效');
+            }
+            let sep = -1;
+            for (let i = 2; i < em.length; i++) {
+                if (em[i] === 0x00) {
+                    sep = i;
+                    break;
+                }
+            }
+            if (sep < 0) throw new Error('clientId RSA 填充分隔符缺失');
+            text += utf8Decode(em.slice(sep + 1));
+        }
+        return text;
+    }
+    function getOrCreateDeviceUniqueId() {
+        const key = 'cx_exam_helper_device_unique_id_v1';
+        try {
+            const saved = GM_getValue(key, null);
+            if (typeof saved === 'string' && /^[0-9a-f]{32}$/i.test(saved)) return saved.toLowerCase();
+        } catch (_) {}
+        let uid = '';
+        try {
+            const bytes = cxRandomBytes(16);
+            uid = Array.from(bytes).map(b => b.toString(16).padStart(2, '0')).join('');
+        } catch (_) {}
+        if (!/^[0-9a-f]{32}$/.test(uid)) {
+            uid = '';
+            while (uid.length < 32) uid += Math.floor(Math.random() * 16).toString(16);
+        }
+        try { GM_setValue(key, uid); } catch (_) {}
+        return uid;
+    }
+
+    function buildDeviceInfo() {
+        return {
+            platform: 'android',
+            app_name: 'com.chaoxing.mobile',
+            app_ver: '7.0.6',
+            mediaDrmId: '',
+            cdtype: '',
+            os_name: 'Android',
+            os_ver: '13',
+            os_lang: 'zh_CN',
+            cpu_ar: 'arm64-v8a',
+            resolution: '1080x2400',
+            brand: 'google',
+            hardware: 'panther',
+            board: 'panther',
+            dpi: '420',
+            device_id: getOrCreateDeviceUniqueId(),
+            oaid: '',
+            cdid: '',
+            time_stamp: String(Date.now())
+        };
+    }
+
+    function getCookieValue(name) {
+        try {
+            const cookies = String(document.cookie || '').split(';');
+            for (let i = 0; i < cookies.length; i++) {
+                const part = cookies[i].trim();
+                const idx = part.indexOf('=');
+                if (idx === -1) continue;
+                if (part.slice(0, idx) === name) {
+                    const val = part.slice(idx + 1);
+                    try { return decodeURIComponent(val); } catch (_) { return val; }
+                }
+            }
+        } catch (_) {}
+        return '';
+    }
+
+    function parseJsonSafe(text) {
+        if (typeof text !== 'string') return null;
+        try { return JSON.parse(text); } catch (_) { return null; }
+    }
+
+    function findClientIdInObject(obj, depth) {
+        if (!obj || typeof obj !== 'object' || depth > 5) return '';
+        if (typeof obj.clientId === 'string' && obj.clientId.trim().length >= 80) {
+            return obj.clientId.trim();
+        }
+        const keys = Object.keys(obj);
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            const v = obj[k];
+            if (typeof v === 'string') {
+                const trimmed = v.trim();
+                if (k === 'clientId' && trimmed.length >= 80) return trimmed;
+                if ((k === 'msg' || k === 'data' || k === 'result') && trimmed.indexOf('clientId') !== -1) {
+                    const nested = parseJsonSafe(trimmed);
+                    if (nested && typeof nested === 'object') {
+                        const found = findClientIdInObject(nested, depth + 1);
+                        if (found) return found;
+                    }
+                }
+                if (k === 'msg' && trimmed.length >= 120 && /^[A-Za-z0-9+/=_-]+$/.test(trimmed)) {
+                    return trimmed;
+                }
+            } else if (v && typeof v === 'object') {
+                const found = findClientIdInObject(v, depth + 1);
+                if (found) return found;
+            }
+        }
+        return '';
+    }
+
+    function summarizeSsoResponse(text, obj) {
+        if (obj && typeof obj === 'object') {
+            const parts = [];
+            ['result', 'status', 'errorCode', 'errorMsg', 'message'].forEach(function (k) {
+                if (obj[k] != null && typeof obj[k] !== 'object') parts.push(k + '=' + String(obj[k]).slice(0, 80));
+            });
+            if (parts.length) return parts.join(', ');
+        }
+        return String(text || '').replace(/\s+/g, ' ').slice(0, 160);
+    }
+
+    function extractClientIdFromSsoText(text) {
+        const trimmed = String(text || '').trim();
+        const parsed = parseJsonSafe(trimmed);
+        let clientId = '';
+        if (parsed && typeof parsed === 'object') clientId = findClientIdInObject(parsed, 0);
+        if (!clientId && trimmed.length >= 120 && /^[A-Za-z0-9+/=_-]+$/.test(trimmed)) clientId = trimmed;
+        if (!clientId) throw new Error('SSO 响应缺少 clientId（' + summarizeSsoResponse(trimmed, parsed) + '）');
+        return clientId;
+    }
+    function gmXhrRequest(options) {
+        const gmDirect = (typeof GM_xmlhttpRequest === 'function')
+            ? GM_xmlhttpRequest
+            : (PAGE_WIN && typeof PAGE_WIN.GM_xmlhttpRequest === 'function' ? PAGE_WIN.GM_xmlhttpRequest : null);
+        if (gmDirect) {
+            return new Promise(function (resolve, reject) {
+                try {
+                    gmDirect(Object.assign({}, options, {
+                        onload: function (res) { resolve(res); },
+                        onerror: function () { reject(new Error('GM_xmlhttpRequest 网络错误')); },
+                        ontimeout: function () { reject(new Error('GM_xmlhttpRequest 请求超时')); }
+                    }));
+                } catch (e) {
+                    reject(e);
+                }
+            });
+        }
+        if (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function') {
+            return Promise.resolve(GM.xmlHttpRequest(options));
+        }
+        return Promise.reject(new Error('GM_xmlhttpRequest 不可用'));
+    }
+
+    function fetchSsoClientId(body) {
+        const fetchFn = (typeof fetch === 'function')
+            ? fetch
+            : (PAGE_WIN && typeof PAGE_WIN.fetch === 'function' ? PAGE_WIN.fetch.bind(PAGE_WIN) : null);
+        if (!fetchFn) return Promise.reject(new Error('浏览器不支持 fetch'));
+        log('[SSO] 使用 fetch 回退（需要跨域与 Cookie 支持）');
+        return fetchFn(CX_SSO_URL, {
+            method: 'POST',
+            credentials: 'include',
+            headers: {
+                'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                'X-Requested-With': 'com.chaoxing.mobile',
+                'Accept': 'application/json, text/plain, */*'
+            },
+            body: body
+        }).then(function (resp) {
+            if (!resp.ok) throw new Error('SSO HTTP ' + resp.status);
+            return resp.text();
+        }).then(function (text) {
+            return extractClientIdFromSsoText(text);
+        });
+    }
+
+    function ssoFetchClientId() {
+        const deviceJson = JSON.stringify(buildDeviceInfo());
+        const encrypted = rsaPublicEncrypt(deviceJson);
+        const body = 'data=' + encodeURIComponent(encrypted);
+        const headers = {
+            'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+            'X-Requested-With': 'com.chaoxing.mobile',
+            'Accept': 'application/json, text/plain, */*'
+        };
+        if (runtime.spoofUa) headers['User-Agent'] = runtime.spoofUa;
+        log('[SSO] 正在用当前会话换取 cid/sc...');
+        return gmXhrRequest({
+            method: 'POST',
+            url: CX_SSO_URL,
+            headers: headers,
+            data: body,
+            timeout: 15000,
+            withCredentials: true
+        }).then(function (res) {
+            const status = res && typeof res.status === 'number' ? res.status : 0;
+            const text = res && typeof res.responseText === 'string' ? res.responseText : '';
+            if (status && (status < 200 || status >= 300)) {
+                throw new Error('SSO HTTP ' + status);
+            }
+            return extractClientIdFromSsoText(text);
+        }).catch(function (err) {
+            const msg = err && err.message ? err.message : String(err);
+            if (!/^SSO (HTTP|响应)/.test(msg)) {
+                log('[SSO] GM 请求失败，尝试 fetch 回退');
+                return fetchSsoClientId(body);
+            }
+            throw err;
+        });
+    }
+
+    function decryptClientId(clientId) {
+        const rawText = rsaPublicRecover(clientId);
+        const parsed = parseJsonSafe(rawText);
+        if (!parsed || typeof parsed !== 'object') {
+            throw new Error('clientId 解密结果不是 JSON: ' + String(rawText || '').slice(0, 80));
+        }
+        const cid = parsed.cid != null ? String(parsed.cid) : '';
+        const sc = parsed.sc != null ? String(parsed.sc) : '';
+        if (!cid || !sc) throw new Error('clientId 解密结果缺少 cid/sc');
+        return { cid: cid, sc: sc, _t: parsed._t != null ? String(parsed._t) : '' };
+    }
+
+    function getRuntimeCreds() {
+        return { cid: runtime.cxcid, sc: runtime.sc, t: runtime.credsT, clientId: runtime.clientId };
+    }
+
+    function clearRuntimeCredentials() {
+        runtime.clientId = null;
+        runtime.cxcid = null;
+        runtime.sc = null;
+        runtime.credsT = null;
+        runtime.credsReady = false;
+        runtime.credsError = null;
+        runtime.credsGeneration++;
+        runtime.credsPromise = null;
+    }
+
+    function applyRuntimeCredentials(clientId, creds, source) {
+        if (!creds || !creds.cid || !creds.sc) throw new Error('凭据缺少 cid/sc');
+        runtime.clientId = clientId;
+        runtime.cxcid = String(creds.cid);
+        runtime.sc = String(creds.sc);
+        runtime.credsT = creds._t != null ? String(creds._t) : '';
+        runtime.credsReady = true;
+        runtime.credsFetching = false;
+        runtime.credsError = null;
+        runtime.ssoFetchedAt = Date.now();
+        runtime.credsRetryAfter = 0;
+        runtime.credsGeneration++;
+        runtime.credsPromise = null;
+        const ssoT = getCookieValue('sso_t');
+        if (ssoT && runtime.credsT && String(ssoT) !== runtime.credsT) {
+            log('[SSO] 提示：clientId._t=' + runtime.credsT + ' 与 cookie sso_t=' + ssoT + ' 不一致，可能不是同一登录会话');
+        }
+        log('[SSO] cid/sc 已就绪（' + source + '）cid=' + runtime.cxcid.slice(0, 12) + '… sc=' + runtime.sc.slice(0, 6) + '…');
+        reportStateToTop();
+        if (IS_TOP && !uiState.collapsed) renderBody();
+    }
+
+    function ensureCredentials(force) {
+        if (!force && runtime.credsReady && runtime.cxcid && runtime.sc) {
+            return Promise.resolve(getRuntimeCreds());
+        }
+        if (!force && runtime.credsPromise) return runtime.credsPromise;
+        const gen = ++runtime.credsGeneration;
+        runtime.credsError = null;
+        runtime.credsFetching = true;
+        reportStateToTop();
+        if (IS_TOP && !uiState.collapsed) renderBody();
+        const p = Promise.resolve().then(function () {
+            return ssoFetchClientId();
+        }).then(function (clientId) {
+            if (gen !== runtime.credsGeneration) return getRuntimeCreds();
+            const creds = decryptClientId(clientId);
+            applyRuntimeCredentials(clientId, creds, force ? '手动刷新' : 'SSO');
+            return getRuntimeCreds();
+        }).catch(function (err) {
+            if (gen === runtime.credsGeneration) {
+                runtime.credsFetching = false;
+                runtime.credsError = err && err.message ? err.message : String(err);
+                if (!runtime.cxcid || !runtime.sc) runtime.credsReady = false;
+                runtime.credsPromise = null;
+                log('[SSO] 获取 cid/sc 失败: ' + runtime.credsError);
+                reportStateToTop();
+                if (IS_TOP && !uiState.collapsed) renderBody();
+            }
+            throw err;
+        });
+        runtime.credsPromise = p;
+        return p;
+    }
+    function tryCaptureClientIdFromText(text) {
+        if (!text || typeof text !== 'string' || text.length > 2000000) return;
+        if (text.indexOf('clientId') === -1) return;
+        const parsed = parseJsonSafe(text);
+        if (!parsed || typeof parsed !== 'object') return;
+        const clientId = findClientIdInObject(parsed, 0);
+        if (!clientId) return;
+        try {
+            const creds = decryptClientId(clientId);
+            if (runtime.credsReady && runtime.cxcid && runtime.sc && (!creds._t || !runtime.credsT || String(creds._t) === runtime.credsT)) {
+                return;
+            }
+            applyRuntimeCredentials(clientId, creds, '页面登录响应');
+        } catch (e) {
+            log('[SSO] 从页面响应解析 clientId 失败: ' + (e && e.message ? e.message : e));
+        }
+    }
+
+    function isChaoxingHost() {
+        const host = String(location.hostname || '').toLowerCase();
+        return /(^|\.)chaoxing\.com$/.test(host) || /(^|\.)xuexi365\.com$/.test(host);
+    }
+
+    function preloadCredentials() {
+        if (!isChaoxingHost()) return;
+        if (!runtime.credsReady && !runtime.credsPromise) {
+            ensureCredentials(false).catch(function () {});
+        }
+    }
+
+    function maybeRefreshCredentialsForSession() {
+        if (!isChaoxingHost()) return;
+        const now = Date.now();
+        if (runtime.credsPromise || now < runtime.credsRetryAfter) return;
+        const ssoT = getCookieValue('sso_t');
+        if (ssoT && runtime.credsT && String(ssoT) !== runtime.credsT) {
+            log('[SSO] 检测到会话 sso_t 变化，重新获取 cid/sc');
+            clearRuntimeCredentials();
+            runtime.credsRetryAfter = now + 15000;
+            ensureCredentials(true).catch(function () {});
+        } else if (!runtime.credsReady || !runtime.cxcid || !runtime.sc) {
+            runtime.credsRetryAfter = now + 15000;
+            ensureCredentials(false).catch(function () {});
+        }
+    }
+
+    function normalizeSignPayload(userInfo) {
+        let payload = userInfo;
+        if (typeof payload === 'string') payload = parseJsonSafe(payload);
+        if (!payload || typeof payload !== 'object') return { data: null, typeFlag: '' };
+        let data = payload.data;
+        if (typeof data === 'string') data = parseJsonSafe(data);
+        if (!data || typeof data !== 'object' || Array.isArray(data)) data = null;
+        const typeFlag = payload.typeFlag == null ? '' : String(payload.typeFlag);
+        return { data: data, typeFlag: typeFlag };
+    }
+
+    function computeSignToken(data, paramToken, cxtime, cxcid, sc) {
+        const map = {};
+        map.paramToken = String(paramToken);
+        Object.keys(data).forEach(function (k) {
+            map[k] = plainString(data[k]);
+        });
+        map.cxtime = String(cxtime);
+        map.cxcid = String(cxcid);
+        const keys = sortedKeys(map);
+        let plain = '';
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            plain += k + (map[k] == null ? '' : String(map[k]));
+        }
+        plain += String(sc);
+        return md5(plain);
+    }
+
+    function makeSignResponse(userInfo) {
+        const normalized = normalizeSignPayload(userInfo);
+        if (!normalized.data) return Promise.reject(new Error('CLIENT_FORM_SIGN 缺少 data 对象'));
+        try {
+            assertFlatSignatureData(normalized.data);
+        } catch (e) {
+            return Promise.reject(e);
+        }
+        const ssoT = getCookieValue('sso_t');
+        if (ssoT && runtime.credsT && String(ssoT) !== runtime.credsT) {
+            log('[SSO] 签名前检测到会话 sso_t 变化，重新获取 cid/sc');
+            clearRuntimeCredentials();
+        }
+        return ensureCredentials(false).then(function (creds) {
+            if (!creds || !creds.cid || !creds.sc) throw new Error('cid/sc 未就绪');
+            const paramToken = webRequestSign(normalized.data);
+            const cxtime = String(Date.now());
+            const cxcid = String(creds.cid);
+            const signToken = computeSignToken(normalized.data, paramToken, cxtime, cxcid, creds.sc);
+            runtime.lastParamToken = paramToken;
+            runtime.lastSignToken = signToken;
+            runtime.lastSignAt = Date.now();
+            runtime.lastSignError = '';
+            runtime.signCount++;
+            log('[签名] 成功 #' + runtime.signCount + ' cid=' + cxcid.slice(0, 10) + '… signToken=' + signToken + ' paramToken=' + paramToken.slice(0, 16) + '…');
+            reportStateToTop();
+            if (IS_TOP && !uiState.collapsed) renderBody();
+            return {
+                success: true,
+                result: 0,
+                typeFlag: normalized.typeFlag,
+                cxcid: cxcid,
+                cxtime: cxtime,
+                paramToken: paramToken,
+                signToken: signToken,
+                checkCount: 0,
+                extraInfo: { code: '' }
+            };
+        });
+    }
+
+    function makeSimpleResponse(name) {
+        const deviceId = runtime.deviceId || getOrCreateDeviceUniqueId();
+        if (name === 'CLIENT_DEVICE_ID') return { deviceId: deviceId, imei: deviceId, success: true };
+        if (name === 'CLIENT_CHECK_URL_TYPE') return { success: true, result: 0, type: 0 };
+        if (name === 'CLIENT_LIMIT_KEYBOARD') return { result: 1, success: true };
+        if (name === 'CLIENT_SCREEN_MONITOR_STATUS') return { result: 1, status: 1, success: true };
+        return { success: true, result: 0 };
+    }
+
+    function emitBridgeResponse(bridge, name, response) {
+        console.log('[响应]', name, response);
+        log('[响应] ' + name + ' result=' + (response && response.result != null ? response.result : 'ok'));
+        const targets = [];
+        if (bridge && typeof bridge.trigger === 'function') targets.push(bridge);
+        if (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function' && targets.indexOf(PAGE_WIN.jsBridge) === -1) {
+            targets.push(PAGE_WIN.jsBridge);
+        }
+        if (!targets.length) {
+            log('[响应] 未找到 trigger，无法回调 ' + name);
+            return;
+        }
+        try {
+            targets[0].trigger(name, response);
+        } catch (e) {
+            log('[响应] trigger 异常: ' + (e && e.message ? e.message : e));
+            if (targets[1]) {
+                try { targets[1].trigger(name, response); } catch (_) {}
+            }
+        }
+    }
+
+    function handleBridgeNotification(name, userInfo, bridge) {
+        console.log('[发送]', name, userInfo);
+        log('[发送] ' + name);
+        const targetBridge = bridge || (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function' ? PAGE_WIN.jsBridge : null);
+        if (name === 'CLIENT_FORM_SIGN') {
+            makeSignResponse(userInfo).then(function (response) {
+                emitBridgeResponse(targetBridge, name, response);
+            }).catch(function (err) {
+                runtime.lastSignError = err && err.message ? err.message : String(err);
+                runtime.lastSignAt = Date.now();
+                log('[签名] 失败: ' + runtime.lastSignError);
+                reportStateToTop();
+                if (IS_TOP && !uiState.collapsed) renderBody();
+                const normalized = normalizeSignPayload(userInfo);
+                emitBridgeResponse(targetBridge, name, {
+                    success: false,
+                    typeFlag: normalized.typeFlag,
+                    signToken: '',
+                    checkCount: 0,
+                    result: 2,
+                    extraInfo: { code: '' }
+                });
+            });
+            return;
+        }
+        setTimeout(function () {
+            emitBridgeResponse(targetBridge, name, makeSimpleResponse(name));
+        }, 100);
+    }
     // ============================================================
     // 0. UA 伪装（学习通手机端 UA，服务端据此判断是否允许参加，参考 chaoxing_pc_ua）
     // ============================================================
+    function buildSpoofUaParts() {
+        const salt = 'ipL$TkeiEmfy1gTXb2XHrdLN0a@7c^vu';
+        const model = 'Pixel 7';
+        const uniqueId = getOrCreateDeviceUniqueId();
+        const suffix = ' (device:' + model + ') Language/zh_CN com.chaoxing.mobile/ChaoXingStudy_3_7.0.6_android_phone_10997_343 (@Kalimdor)_' + uniqueId;
+        const hash = md5('(schild:' + salt + ')' + suffix);
+        const httpAgent = 'Mozilla/5.0 (Linux; Android 13; Pixel 7 Build/TQ3A.230805.001; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.6099.230 Mobile Safari/537.36';
+        return {
+            ua: httpAgent + ' (schild:' + hash + ')' + suffix,
+            httpAgent: httpAgent,
+            suffix: suffix,
+            schild: hash,
+            uniqueId: uniqueId,
+            model: model
+        };
+    }
+
     function installUASpoof() {
         if (PAGE_WIN.__CX_UA_SPOOFED__) return;
         PAGE_WIN.__CX_UA_SPOOFED__ = true;
-        var ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1 com.ssreader.ChaoXingStudy/ChaoXingStudy_3_6.7.1_ios_phone';
-        var nav = PAGE_WIN.navigator;
+        const parts = buildSpoofUaParts();
+        const ua = parts.ua;
+        PAGE_WIN.__CX_SPOOF_UA__ = ua;
+        PAGE_WIN.__CX_SPOOF_UA_PARTS__ = parts;
+        PAGE_WIN.__CX_DEVICE_UNIQUE_ID__ = parts.uniqueId;
+        const nav = PAGE_WIN.navigator;
+        let navProto = null;
+        try {
+            navProto = (PAGE_WIN.Navigator && PAGE_WIN.Navigator.prototype)
+                || (typeof Navigator !== 'undefined' ? Navigator.prototype : null);
+        } catch (_) {}
         function def(target, prop, getter) {
             try { Object.defineProperty(target, prop, { get: getter, configurable: true }); return true; }
             catch (e) { return false; }
         }
-        def(nav, 'userAgent', function () { return ua; });
-        def(nav, 'appVersion', function () { return ua.replace('Mozilla/', ''); });
-        def(nav, 'platform', function () { return 'iPhone'; });
-        def(nav, 'vendor', function () { return 'Apple Computer, Inc.'; });
-        def(nav, 'maxTouchPoints', function () { return 5; });
-        def(Navigator.prototype, 'userAgent', function () { return ua; });
+        function defNav(prop, value) {
+            def(nav, prop, function () { return value; });
+            if (navProto) def(navProto, prop, function () { return value; });
+        }
+        defNav('userAgent', ua);
+        defNav('appVersion', ua.replace(/^Mozilla\//, ''));
+        defNav('platform', 'Linux armv8l');
+        defNav('vendor', 'Google Inc.');
+        defNav('maxTouchPoints', 5);
         def(nav, 'ua', function () { return ua; });
         try {
-            var ud = nav.userAgentData;
+            const ud = nav.userAgentData;
             if (ud) {
                 def(ud, 'mobile', function () { return true; });
-                def(ud, 'platform', function () { return 'iPhone'; });
-                def(ud, 'platforms', function () { return ['iPhone']; });
-                def(ud, 'brands', function () { return [{ brand: 'Mobile Safari', version: '17.5' }, { brand: 'ChaoXingStudy', version: '3.6.7.1' }]; });
-                def(ud, 'fullVersionList', function () { return [{ brand: 'Mobile Safari', version: '17.5' }, { brand: 'ChaoXingStudy', version: '3.6.7.1' }]; });
+                def(ud, 'platform', function () { return 'Android'; });
+                def(ud, 'platforms', function () { return ['Android']; });
+                def(ud, 'brands', function () { return [{ brand: 'Chromium', version: '120' }, { brand: 'Google Chrome', version: '120' }, { brand: 'Not_A Brand', version: '99' }]; });
+                def(ud, 'fullVersionList', function () { return [{ brand: 'Chromium', version: '120.0.6099.230' }, { brand: 'Google Chrome', version: '120.0.6099.230' }, { brand: 'Not_A Brand', version: '99.0.0.0' }]; });
             }
-        } catch (e) {}
-        console.log('[学习通辅助] UA 伪装已启用（学习通手机端）');
+        } catch (_) {}
+        console.log('[学习通辅助] Android 7.0.6 schild UA 伪装已启用');
     }
 
     // ============================================================
@@ -349,72 +1295,80 @@
         if (!bridge || typeof bridge !== 'object' || bridge.__cxExactHooked) return;
         bridge.__cxExactHooked = true;
 
-        // 先做输入法检测的 patch，避免后续覆盖 trigger/bind 时丢失
         patchBridgeForInputMethod(bridge);
 
-        var fakeDeviceId = 'IMEI_' + Math.random().toString(36).substr(2, 16).toUpperCase();
-
-        bridge.postNotification = function (name, userInfo) {
-            console.log('[发送]', name, userInfo);
-            log('[发送] ' + name);
-
-            setTimeout(function () {
-                var response = { success: true, result: 0 };
-
-                if (name === 'CLIENT_FORM_SIGN') {
-                    var typeFlag = '';
-                    try {
-                        typeFlag = userInfo.typeFlag;
-                    } catch (e) {}
-
-                    response = {
-                        success: true,
-                        result: 0,
-                        typeFlag: typeFlag,
-                        cxcid: fakeDeviceId,
-                        cxtime: String(Date.now()),
-                        paramToken: 'pt_' + Date.now(),
-                        signToken: 'st_' + Date.now(),
-                        checkCount: '0',
-                        extraInfo: { code: '' }
-                    };
-                } else if (name === 'CLIENT_DEVICE_ID') {
-                    response = { deviceId: fakeDeviceId, imei: fakeDeviceId, success: true };
-                } else if (name === 'CLIENT_CHECK_URL_TYPE') {
-                    response = { success: true, result: 0, type: 0 };
-                } else if (name === 'CLIENT_LIMIT_KEYBOARD') {
-                    // 直接返回通过值，避免页面显示「考试需选择使用学习通输入法」
-                    response = { result: 1, success: true };
-                }
-
-                console.log('[响应]', name, response);
-                log('[响应] ' + name + ' result=' + response.result);
-
-                try {
-                    bridge.trigger(name, response);
-                } catch (e) {
-                    if (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function') {
-                        PAGE_WIN.jsBridge.trigger(name, response);
-                    }
-                }
-            }, 100);
-        };
-
-        if (typeof bridge.setDevice === 'function') {
-            try { bridge.setDevice('ios'); } catch (e) {}
+        try {
+            bridge.postNotification = function (name, userInfo) {
+                handleBridgeNotification(name, userInfo, bridge);
+            };
+            bridge.__cxPostNotificationHooked = true;
+        } catch (e) {
+            log('JSBridge postNotification Hook 失败: ' + (e && e.message ? e.message : e));
         }
+
+        try {
+            Object.defineProperty(bridge, 'device', {
+                configurable: true,
+                enumerable: true,
+                get: function () { return 'android'; },
+                set: function () {}
+            });
+        } catch (_) {
+            try { bridge.device = 'android'; } catch (_) {}
+        }
+
+        const origSetDevice = bridge.setDevice;
+        try {
+            if (typeof origSetDevice === 'function') {
+                bridge.setDevice = function () {
+                    try { origSetDevice.call(this, 'android'); } catch (_) {}
+                    return undefined;
+                };
+                bridge.setDevice('android');
+            }
+        } catch (_) {}
 
         runtime.jsvBridgeHooked = true;
         reportStateToTop();
         if (IS_TOP && !uiState.collapsed) renderBody();
-        log('JSBridge Hook 已安装 (postNotification -> trigger)');
+        log('JSBridge Hook 已安装 (android, postNotification -> trigger)');
+    }
+
+    function androidBridgePostNotification(name, payload) {
+        let parsedPayload = payload;
+        if (typeof payload === 'string') {
+            const parsed = parseJsonSafe(payload);
+            if (parsed !== null) parsedPayload = parsed;
+        }
+        let target = null;
+        try { target = PAGE_WIN.jsBridge; } catch (_) {}
+        if (target && target.__cxPostNotificationHooked && typeof target.postNotification === 'function') {
+            return target.postNotification(name, parsedPayload);
+        }
+        handleBridgeNotification(name, parsedPayload, target);
+    }
+
+    function createAndroidJsBridgeShim() {
+        return { postNotification: androidBridgePostNotification };
+    }
+
+    function hookAndroidJsBridgeInstance(obj) {
+        if (!obj || typeof obj !== 'object') return false;
+        if (obj.__cxAndroidPostHooked) return true;
+        try {
+            obj.postNotification = androidBridgePostNotification;
+            obj.__cxAndroidPostHooked = true;
+            return true;
+        } catch (_) {
+            return false;
+        }
     }
 
     function installJsBridgeHookExact() {
         if (PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__) return;
         PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__ = true;
 
-        var current = PAGE_WIN.jsBridge;
+        let current = PAGE_WIN.jsBridge;
         if (current) hookJsBridgeInstance(current);
 
         try {
@@ -431,10 +1385,39 @@
             });
         } catch (e) {}
 
-        var poll = setInterval(function () {
+        let currentAndroid = PAGE_WIN.androidjsbridge;
+        if (!currentAndroid || typeof currentAndroid !== 'object' || !hookAndroidJsBridgeInstance(currentAndroid)) {
+            currentAndroid = createAndroidJsBridgeShim();
+            currentAndroid.__cxAndroidPostHooked = true;
+        }
+        try {
+            Object.defineProperty(PAGE_WIN, 'androidjsbridge', {
+                configurable: true,
+                enumerable: true,
+                get() { return currentAndroid; },
+                set(val) {
+                    if (val && typeof val === 'object') {
+                        currentAndroid = val;
+                        if (!hookAndroidJsBridgeInstance(currentAndroid)) {
+                            currentAndroid = createAndroidJsBridgeShim();
+                            currentAndroid.__cxAndroidPostHooked = true;
+                        }
+                    } else {
+                        currentAndroid = createAndroidJsBridgeShim();
+                        currentAndroid.__cxAndroidPostHooked = true;
+                    }
+                }
+            });
+        } catch (e) {}
+
+        const poll = setInterval(function () {
             if (PAGE_WIN.jsBridge && !PAGE_WIN.jsBridge.__cxExactHooked) {
                 current = PAGE_WIN.jsBridge;
                 hookJsBridgeInstance(current);
+            }
+            const ab = PAGE_WIN.androidjsbridge;
+            if (ab && typeof ab === 'object' && !ab.__cxAndroidPostHooked) {
+                hookAndroidJsBridgeInstance(ab);
             }
         }, 100);
         setTimeout(function () { clearInterval(poll); }, 30000);
@@ -728,6 +1711,7 @@
                 return originalFetch.apply(this, args).then(response => {
                     try {
                         response.clone().text().then(text => {
+                            tryCaptureClientIdFromText(text);
                             try { extractParamsFromJson(JSON.parse(text)); }
                             catch (_) { const m = extractFromHtmlString(text); if (Object.keys(m).length) mergeParams(runtime.params, m); }
                         }).catch(() => {});
@@ -747,6 +1731,7 @@
             this.addEventListener('load', function () {
                 try {
                     const text = this.responseText || '';
+                    tryCaptureClientIdFromText(text);
                     try { extractParamsFromJson(JSON.parse(text)); }
                     catch (_) { const m = extractFromHtmlString(text); if (Object.keys(m).length) mergeParams(runtime.params, m); }
                 } catch (_) {}
@@ -879,6 +1864,9 @@
             .badge { display: inline-block; padding: 1px 6px; border-radius: 4px; font-size: 10px; }
             .badge.ok { background: rgba(80, 200, 120, 0.18); color: #6fdc9a; }
             .badge.no { background: rgba(255,255,255,0.08); color: #777; }
+            .about-text { font-size: 12px; line-height: 1.7; color: #bcbcc5; }
+            .about-text code { color: #8cc4ff; font-family: monospace; font-size: 11px; }
+            .about-text .warn { color: #ffcc80; }
         `;
         shadowRoot.appendChild(style);
 
@@ -891,7 +1879,7 @@
         panel.className = 'panel hidden';
         panel.innerHTML = `
             <div class="header" id="panel-header">
-                <span class="title">⚙ 考试辅助</span>
+                <span class="title">⚙ 考试辅助 v4.3</span>
                 <button class="close-btn" id="panel-close">✕</button>
             </div>
             <div class="tabs">
@@ -1048,6 +2036,25 @@
             getExamParams(true);
             const p = runtime.params;
             const autoUrl = buildExamUrl();
+            const credsBadge = runtime.credsFetching
+                ? '<span class="badge no">获取中</span>'
+                : runtime.credsReady
+                    ? '<span class="badge ok">已就绪</span>'
+                    : '<span class="badge no">未就绪</span>';
+            const cidFull = runtime.cxcid ? String(runtime.cxcid) : '';
+            const scFull = runtime.sc ? String(runtime.sc) : '';
+            const cidShort = cidFull ? cidFull.slice(0, 12) + '…' : '—';
+            const scShort = scFull ? scFull.slice(0, 10) + '…' : '—';
+            const paramTokenFull = runtime.lastParamToken ? String(runtime.lastParamToken) : '';
+            const paramTokenShort = paramTokenFull ? paramTokenFull.slice(0, 24) + '…' : '—';
+            const signTokenFull = runtime.lastSignToken ? String(runtime.lastSignToken) : '';
+            const ua = runtime.spoofUa ? String(runtime.spoofUa) : '';
+            const lastSignSummary = runtime.lastSignAt
+                ? (runtime.lastSignError ? '失败' : '成功') + ' · ' + new Date(runtime.lastSignAt).toLocaleTimeString()
+                : '—';
+            const credsErrorRow = runtime.credsError
+                ? '<div class="param-row"><span class="param-key">SSO 错误</span><span class="param-val" style="color:#ff8a8a;">' + escapeHtml(runtime.credsError) + '</span></div>'
+                : '';
 
             const rows = ['courseId', 'classId', 'cpi', 'enc', 'openc', 'taskrefId'].map(k => `
                 <div class="param-row">
@@ -1064,6 +2071,20 @@
                     <button class="btn success" id="btn-copy-url">📋 生成并复制手机端网址</button>
                 </div>
                 <div class="url-box" id="url-box">${autoUrl || '—'}</div>
+                <div class="section-title" style="margin-top:14px;">进考签名 (cid/sc)</div>
+                <div class="param-row"><span class="param-key">状态</span><span class="param-val">${credsBadge}</span></div>
+                <div class="param-row"><span class="param-key">cxcid</span><span class="param-val" title="${escapeHtml(cidFull)}">${escapeHtml(cidShort)}</span></div>
+                <div class="param-row"><span class="param-key">sc</span><span class="param-val" title="${escapeHtml(scFull)}">${escapeHtml(scShort)}</span></div>
+                <div class="param-row"><span class="param-key">签名次数</span><span class="param-val">${runtime.signCount || 0}</span></div>
+                <div class="param-row"><span class="param-key">最近签名</span><span class="param-val">${escapeHtml(lastSignSummary)}</span></div>
+                <div class="param-row"><span class="param-key">最近 paramToken</span><span class="param-val" title="${escapeHtml(paramTokenFull)}">${escapeHtml(paramTokenShort)}</span></div>
+                <div class="param-row"><span class="param-key">最近 signToken</span><span class="param-val">${escapeHtml(signTokenFull || '—')}</span></div>
+                ${credsErrorRow}
+                <div class="section-title" style="margin-top:14px;">伪装 UA（HTTP 请求头需另行同步）</div>
+                <div class="url-box" id="ua-box">${escapeHtml(ua || '—')}</div>
+                <div class="btn-row">
+                    <button class="btn" id="btn-copy-ua">📋 复制伪装 UA</button>
+                </div>
                 <div class="section-title" style="margin-top:14px;">运行日志</div>
                 <div class="log-box" id="log-box"></div>
             `;
@@ -1089,7 +2110,32 @@
                 if (box) box.textContent = url;
             });
 
+            body.querySelector('#btn-copy-ua')?.addEventListener('click', async () => {
+                const ua = runtime.spoofUa || '';
+                const ok = ua ? await copyText(ua) : false;
+                const btn = body.querySelector('#btn-copy-ua');
+                if (btn) {
+                    const oldText = btn.textContent;
+                    btn.textContent = ok ? '✅ 伪装 UA 已复制' : '⚠ 复制失败';
+                    setTimeout(() => { if (btn && btn.isConnected) btn.textContent = oldText; }, 1800);
+                }
+            });
+
         } else if (tab === 'actions') {
+            const credsBadge = runtime.credsFetching
+                ? '<span class="badge no">获取中</span>'
+                : runtime.credsReady
+                    ? '<span class="badge ok">已就绪</span>'
+                    : '<span class="badge no">未就绪</span>';
+            const lastSignSummary = runtime.lastSignAt
+                ? (runtime.lastSignError ? '失败' : '成功') + ' · ' + new Date(runtime.lastSignAt).toLocaleTimeString()
+                : '—';
+            const credsErrorRow = runtime.credsError
+                ? '<div class="param-row"><span class="param-key">SSO 错误</span><span class="param-val" style="color:#ff8a8a;">' + escapeHtml(runtime.credsError) + '</span></div>'
+                : '';
+            const signErrorRow = runtime.lastSignError
+                ? '<div class="param-row"><span class="param-key">签名错误</span><span class="param-val" style="color:#ff8a8a;">' + escapeHtml(runtime.lastSignError) + '</span></div>'
+                : '';
             body.innerHTML = `
                 <div class="section-title">快捷操作</div>
                 <div class="btn-row">
@@ -1099,7 +2145,15 @@
                 <div class="btn-row">
                     <button class="btn" id="btn-proctor">${runtime.proctoringBypassed ? '✅ 防监控已启用' : (runtime.proctorWaiting ? '⏳ 等待进入答题页...' : '启用防监控绕过')}</button>
                 </div>
+                <div class="btn-row">
+                    <button class="btn" id="btn-creds">${runtime.credsFetching ? '⏳ 正在获取 cid/sc' : '🔄 重新获取 cid/sc'}</button>
+                </div>
                 <div class="section-title" style="margin-top:14px;">状态</div>
+                <div class="param-row"><span class="param-key">进考签名 (cid/sc)</span><span class="param-val">${credsBadge}</span></div>
+                <div class="param-row"><span class="param-key">签名次数</span><span class="param-val">${runtime.signCount || 0}</span></div>
+                <div class="param-row"><span class="param-key">最近签名</span><span class="param-val">${escapeHtml(lastSignSummary)}</span></div>
+                ${credsErrorRow}
+                ${signErrorRow}
                 <div class="param-row"><span class="param-key">反调试(禁用断点)</span><span class="param-val">${runtime.antiDebugEnabled ? '<span class="badge ok">已启用</span>' : '<span class="badge no">未启用</span>'}</span></div>
                 <div class="param-row"><span class="param-key">验证码回调</span><span class="param-val">${runtime.captchaHooked ? '<span class="badge ok">已注册</span>' : '<span class="badge no">未注册</span>'}</span></div>
                 <div class="param-row"><span class="param-key">输入法检测绕过</span><span class="param-val">${runtime.inputMethodBypassed ? '<span class="badge ok">已启用</span>' : '<span class="badge no">未启用</span>'}</span></div>
@@ -1115,14 +2169,21 @@
             body.querySelector('#btn-hook')?.addEventListener('click', () => { installJsBridgeHookExact(); renderBody(); });
             body.querySelector('#btn-version')?.addEventListener('click', () => { bypassAppVersionCheck(true); renderBody(); });
             body.querySelector('#btn-proctor')?.addEventListener('click', () => { bypassProctoring(true); renderBody(); });
+            body.querySelector('#btn-creds')?.addEventListener('click', () => {
+                ensureCredentials(true).catch(() => {});
+                renderBody();
+            });
 
         } else {
             body.innerHTML = `
                 <div class="about-text">
-                    <strong>学习通考试辅助 v4.2</strong><br>
-                    • 新增<strong>绕过输入法检测</strong>：拦截 <code>CLIENT_LIMIT_KEYBOARD</code> 与 <code>CLIENT_SCREEN_MONITOR_STATUS</code> 回包，统一规整为通过值，并包裹 <code>bind</code> 主动补发 <code>{result:1}</code>；<br>
-                    • 已整合禁用反调试、验证码回调、JSBridge Hook、APP 版本绕过；<br>
-                    • 自动抓取参数生成手机端 <code>task-exam</code> 网址。
+                    <strong>学习通考试辅助 v4.3</strong><br>
+                    • <strong>真实端侧签名</strong>：内置 APK 私钥，按 RSA-1024/SHA-256 生成 <code>paramToken</code>，并用当前会话 <code>cid/sc</code> 计算 <code>signToken</code>；<br>
+                    • <strong>SSO 凭据</strong>：按当前登录会话换取 <code>cid/sc</code>，检测到会话变化后自动重取；<br>
+                    • <strong>Android 7.0.6 UA</strong>：使用 <code>10997/343</code>、<code>@Kalimdor</code> 与 <code>schild</code> 算法生成伪装 UA；<br>
+                    • JSBridge 强制为 Android，同时包裹 <code>androidjsbridge.postNotification</code>，并整合版本绕过、输入法绕过、防监控、反调试与验证码回调；<br>
+                    • 自动抓取参数生成手机端 <code>task-exam</code> 网址。<br><br>
+                    <span class="warn">注意：</span>页面脚本只能修改 <code>navigator.userAgent</code>，无法修改真实 HTTP 请求头。请从「参数」页复制伪装 UA，填到 Header Editor / ModHeader 的 <code>User-Agent</code>，并添加 <code>X-Requested-With: com.chaoxing.mobile</code>。若仍提示访问异常，请确认 <code>cid/sc</code> 与当前 cookie 登录会话同源。
                 </div>
             `;
         }
@@ -1139,6 +2200,7 @@
     hookNetworkForParams();
 
     function boot() {
+        if (IS_TOP) preloadCredentials();
         getExamParams(false);
 
         if (IS_TOP) {
@@ -1154,10 +2216,12 @@
         let scanCount = 0;
         const scanTimer = setInterval(() => {
             getExamParams(true);
+            maybeRefreshCredentialsForSession();
             scanCount++;
             if (IS_TOP && !uiState.collapsed) renderBody();
             if (scanCount >= 15) clearInterval(scanTimer);
         }, 1000);
+        setInterval(maybeRefreshCredentialsForSession, 5000);
     }
 
     if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
@@ -1175,6 +2239,7 @@
         if (location.href !== lastUrl) {
             lastUrl = location.href;
             getExamParams(true);
+            maybeRefreshCredentialsForSession();
             if (IS_TOP && !uiState.collapsed) renderBody();
             if (isExamPage()) applyProctoringBypassNow();
         }
