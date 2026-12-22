@@ -212,6 +212,9 @@
         var lastTouch = null;
         var jqHandler = null;
         var confirmWrapper = null;
+        var lastPrevHandledAt = 0;
+        var navPointerStyleAdded = false;
+        var pendingNavToken = 0;
 
         function read(name) {
             try {
@@ -357,6 +360,160 @@
             return confirmWrapper;
         }
 
+        function ensureNavPointerStyle() {
+            if (navPointerStyleAdded) return;
+            navPointerStyleAdded = true;
+            try {
+                var style = document.createElement('style');
+                style.id = 'cx-nav-pointer-events';
+                style.textContent = '.turnPage,.turnPage a,#preQuestion,#nextQuestion,#topreview1,#topreview2,.answerSheetBox,.answerSheetBox a,.answerSheetBox .nav-revise{pointer-events:auto !important;}';
+                var target = document.head || document.documentElement || document.body;
+                if (!target) { navPointerStyleAdded = false; return; }
+                target.appendChild(style);
+            } catch (_) { navPointerStyleAdded = false; }
+        }
+
+        function ensureExamNavigationHooks() {
+            var currentLock = null;
+            try { currentLock = w.lockSubmit; } catch (_) {}
+            if (typeof currentLock === 'function' && !currentLock.__cxNavLockWrapped) {
+                var origLock = currentLock;
+                var wrappedLock = function (lock, timeout) {
+                    var ret = origLock.apply(this, arguments);
+                    if (lock) {
+                        var ms = (timeout === undefined || timeout === null) ? 5200 : Number(timeout);
+                        if (!isFinite(ms) || ms < 10000) {
+                            try { w.__cxFinalSubmitLocked = false; } catch (_) {}
+                            ensureNavPointerStyle();
+                        } else {
+                            try { w.__cxFinalSubmitLocked = true; } catch (_) {}
+                        }
+                    } else {
+                        try { w.__cxFinalSubmitLocked = false; } catch (_) {}
+                    }
+                    return ret;
+                };
+                wrappedLock.__cxNavLockWrapped = true;
+                wrappedLock.__cxOrig = origLock;
+                try { w.lockSubmit = wrappedLock; } catch (_) {}
+                if (w.lockSubmit !== wrappedLock) {
+                    try {
+                        Object.defineProperty(w, 'lockSubmit', {
+                            configurable: true,
+                            writable: true,
+                            value: wrappedLock
+                        });
+                    } catch (_) {}
+                }
+            }
+
+            var currentSubmit = null;
+            try { currentSubmit = w.submitForm; } catch (_) {}
+            if (typeof currentSubmit === 'function' && !currentSubmit.__cxNavSubmitWrapped) {
+                var origSubmit = currentSubmit;
+                var wrappedSubmit = function (tempSave, callback) {
+                    var self = this;
+                    var args = arguments;
+                    if (!tempSave || typeof callback !== 'function') {
+                        return origSubmit.apply(self, args);
+                    }
+                    var savingFlag = false;
+                    try {
+                        savingFlag = !!(w.Ueditor_Edit_Timed_Saving || w.Ueditor_LocalCache_Saving || w.Ueditor_Attachment_Saving);
+                    } catch (_) {}
+                    if (w.__cxFinalSubmitLocked) return undefined;
+
+                    var lockedNow = false;
+                    var ajaxNow = false;
+                    try { lockedNow = !!w.submitOnce; } catch (_) {}
+                    try { ajaxNow = !!w.submitAjaxHandle; } catch (_) {}
+                    if (!lockedNow && !ajaxNow && !savingFlag) return origSubmit.apply(self, args);
+
+                    var startedAt = Date.now();
+                    var done = false;
+                    var navToken = ++pendingNavToken;
+                    var retry = function () {
+                        if (done) return;
+                        if (navToken !== pendingNavToken) { done = true; return; }
+                        try {
+                            if (w.__cxFinalSubmitLocked) { done = true; return; }
+                        } catch (_) {}
+                        var locked = false;
+                        var ajaxPending = false;
+                        var savingNow = false;
+                        try { locked = !!w.submitOnce; } catch (_) {}
+                        try { ajaxPending = !!w.submitAjaxHandle; } catch (_) {}
+                        try {
+                            savingNow = !!(w.Ueditor_Edit_Timed_Saving || w.Ueditor_LocalCache_Saving || w.Ueditor_Attachment_Saving);
+                        } catch (_) {}
+                        var elapsed = Date.now() - startedAt;
+                        var savingStalled = savingNow && !ajaxPending && elapsed >= 2600;
+                        if ((locked || ajaxPending || (savingNow && !savingStalled)) && elapsed < 7000) {
+                            setTimeout(retry, 80);
+                            return;
+                        }
+                        if (locked || ajaxPending || savingNow) {
+                            try { if (typeof w.lockSubmit === 'function') w.lockSubmit(false); } catch (_) {}
+                            try { w.submitOnce = false; } catch (_) {}
+                            try { w.submitAjaxHandle = null; } catch (_) {}
+                            try {
+                                w.Ueditor_Edit_Timed_Saving = false;
+                                w.Ueditor_LocalCache_Saving = false;
+                                w.Ueditor_Attachment_Saving = false;
+                            } catch (_) {}
+                        }
+                        done = true;
+                        if (navToken !== pendingNavToken) return;
+                        try {
+                            return origSubmit.apply(self, args);
+                        } catch (err) {
+                            try { console.error('[CX] 延迟切题提交异常', err); } catch (_) {}
+                        }
+                    };
+                    setTimeout(retry, 80);
+                    return undefined;
+                };
+                wrappedSubmit.__cxNavSubmitWrapped = true;
+                wrappedSubmit.__cxOrig = origSubmit;
+                try { w.submitForm = wrappedSubmit; } catch (_) {}
+                if (w.submitForm !== wrappedSubmit) {
+                    try {
+                        Object.defineProperty(w, 'submitForm', {
+                            configurable: true,
+                            writable: true,
+                            value: wrappedSubmit
+                        });
+                    } catch (_) {}
+                }
+            }
+
+            try {
+                if (!w.submitOnce) w.__cxFinalSubmitLocked = false;
+            } catch (_) {}
+            ensureNavPointerStyle();
+        }
+
+        function onPrevQuestionClick(event) {
+            var target = event && event.target;
+            if (target && target.nodeType === 3) target = target.parentElement;
+            if (!target || typeof target.closest !== 'function') return;
+            var prevEl = null;
+            try { prevEl = target.closest('#preQuestion, .turnPage a.prev'); } catch (_) {}
+            if (!prevEl) return;
+            try {
+                if (prevEl.tagName && prevEl.tagName.toLowerCase() !== 'a') return;
+                if (prevEl.classList && prevEl.classList.contains('noPrev')) return;
+            } catch (_) {}
+            if (typeof w.getTheNextQuestion !== 'function') return;
+            var now = Date.now();
+            if (now - lastPrevHandledAt < 500) return;
+            lastPrevHandledAt = now;
+            stopEvent(event);
+            try { w.getTheNextQuestion(prevEl, -1); } catch (err) {
+                try { console.error('[CX] 上一题跳转异常', err); } catch (_) {}
+            }
+        }
+
         function sync() {
             var startEl = document.querySelector('#start');
             if (startEl) {
@@ -366,6 +523,7 @@
                 bindJq(startEl);
             }
             ensureConfirmWrapper();
+            ensureExamNavigationHooks();
         }
 
         var api = {
@@ -393,6 +551,8 @@
             try { w.addEventListener(type, onStartEvent, true); } catch (_) {}
             try { document.addEventListener(type, onStartEvent, true); } catch (_) {}
         });
+        try { w.addEventListener('click', onPrevQuestionClick, true); } catch (_) {}
+        try { document.addEventListener('click', onPrevQuestionClick, true); } catch (_) {}
         try { document.addEventListener('touchstart', onTouchStart, true); } catch (_) {}
         try { document.addEventListener('touchmove', onTouchMove, true); } catch (_) {}
 
