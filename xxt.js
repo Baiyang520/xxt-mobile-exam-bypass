@@ -1,7 +1,7 @@
 // ==UserScript==
-// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.3)
+// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.4)
 // @namespace    http://tampermonkey.net/
-// @version      4.3
+// @version      4.4
 // @description  真实端侧签名（RSA-1024/SHA-256）+ SSO 获取 cid/sc + Android 7.0.6 schild UA，整合反调试+验证码回调+JSBridge Hook+版本绕过+输入法检测绕过
 // @author       Baiyang521
 // @match        *://*.chaoxing.com/*
@@ -60,6 +60,7 @@
 
     const IS_TOP = PAGE_WIN.top === PAGE_WIN.self;
     installUASpoof();   // UA 伪装：让服务端识别为学习通手机端（尽早执行）
+    injectPageContextHelper();   // 页面主世界 Helper：兼容 const/let 词法绑定并持续接管入口页
 
     // ============================================================
     // 0. 配置与状态
@@ -87,6 +88,8 @@
     const runtime = {
         params: { courseId: null, classId: null, cpi: null, enc: null, openc: null, taskrefId: null },
         builtUrl: '',
+        bridge: null,
+        androidBridge: null,
         jsvBridgeHooked: false,
         captchaHooked: false,
         inputMethodBypassed: false,
@@ -94,6 +97,18 @@
         proctoringBypassed: false,
         versionWaiting: false,
         proctorWaiting: false,
+        versionHookInstalled: false,
+        pageHooksInstalled: false,
+        pageHookTimer: null,
+        confirmWrapper: null,
+        confirmOriginal: null,
+        jqStartHandler: null,
+        captchaWrapper: null,
+        captchaOriginal: null,
+        captchaValidate: '',
+        lastStartInvokeAt: 0,
+        lastBridgeErrorLogAt: 0,
+        lastUrl: location.href,
         antiDebugEnabled: false,
         spoofUa: PAGE_WIN.__CX_SPOOF_UA__ || '',
         deviceId: PAGE_WIN.__CX_DEVICE_UNIQUE_ID__ || null,
@@ -175,10 +190,308 @@
         });
     }
 
+    const PAGE_IDENTIFIER_RE = /^[A-Za-z_$][\w$]*$/;
+
+    function getPageHelper() {
+        try {
+            const helper = PAGE_WIN.__CX_PAGE_HELPER__;
+            if (helper && typeof helper === 'object') return helper;
+        } catch (_) {}
+        return null;
+    }
+
+    function pageContextHelper() {
+        var w = window;
+        if (w.__CX_PAGE_HELPER_INSTALLED__ && w.__CX_PAGE_HELPER__ && typeof w.__CX_PAGE_HELPER__.sync === 'function') {
+            try { w.__CX_PAGE_HELPER__.sync(); } catch (_) {}
+            return;
+        }
+        w.__CX_PAGE_HELPER_INSTALLED__ = true;
+
+        var lastStartHandledAt = 0;
+        var lastTouch = null;
+        var jqHandler = null;
+        var confirmWrapper = null;
+
+        function read(name) {
+            try {
+                if (name === 'preEnter') return typeof preEnter !== 'undefined' ? preEnter : undefined;
+                if (name === 'confirmEnterPop') return typeof confirmEnterPop !== 'undefined' ? confirmEnterPop : undefined;
+                if (name === 'jsBridge') return typeof jsBridge !== 'undefined' ? jsBridge : undefined;
+                if (name === 'androidjsbridge') return typeof androidjsbridge !== 'undefined' ? androidjsbridge : undefined;
+                if (name === '$') return typeof $ !== 'undefined' ? $ : undefined;
+                if (name === 'jQuery') return typeof jQuery !== 'undefined' ? jQuery : undefined;
+                if (name === 'editors') return typeof editors !== 'undefined' ? editors : undefined;
+                if (name === 'TestRelationInfo') return typeof TestRelationInfo !== 'undefined' ? TestRelationInfo : undefined;
+                if (name === 'courseId') return typeof courseId !== 'undefined' ? courseId : undefined;
+                if (name === 'classId') return typeof classId !== 'undefined' ? classId : undefined;
+                if (name === 'taskrefId') return typeof taskrefId !== 'undefined' ? taskrefId : undefined;
+                if (name === 'taskRefId') return typeof taskRefId !== 'undefined' ? taskRefId : undefined;
+                if (name === 'taskrefid') return typeof taskrefid !== 'undefined' ? taskrefid : undefined;
+                if (name === 'cpi') return typeof cpi !== 'undefined' ? cpi : undefined;
+                if (name === 'enc') return typeof enc !== 'undefined' ? enc : undefined;
+                if (name === 'openc') return typeof openc !== 'undefined' ? openc : undefined;
+                if (name === '_jsBridgeReady') return typeof _jsBridgeReady !== 'undefined' ? _jsBridgeReady : undefined;
+            } catch (_) {}
+            try { return w[name]; } catch (_) {}
+            return undefined;
+        }
+
+        function getPre() {
+            var pre = read('preEnter');
+            return typeof pre === 'function' ? pre : null;
+        }
+
+        function getJq() {
+            var jq = read('$');
+            if (typeof jq === 'function') return jq;
+            jq = read('jQuery');
+            return typeof jq === 'function' ? jq : null;
+        }
+
+        function stopEvent(event) {
+            if (!event) return;
+            try { if (event.preventDefault) event.preventDefault(); } catch (_) {}
+            try { if (event.stopPropagation) event.stopPropagation(); } catch (_) {}
+            try { if (event.stopImmediatePropagation) event.stopImmediatePropagation(); } catch (_) {}
+        }
+
+        function invokePre(startEl, event, preFn) {
+            var pre = typeof preFn === 'function' ? preFn : getPre();
+            if (typeof pre !== 'function') return false;
+            stopEvent(event);
+            var now = Date.now();
+            if (now - lastStartHandledAt < 500) return true;
+            lastStartHandledAt = now;
+            w.__cxPageLastInvoke = now;
+            try {
+                pre.call(startEl || w, event);
+                return true;
+            } catch (err) {
+                try { console.error('[CX] preEnter 调用异常', err); } catch (_) {}
+                return false;
+            }
+        }
+
+        function onTouchStart(event) {
+            var t = event && event.touches && event.touches[0];
+            if (!t) { lastTouch = null; return; }
+            lastTouch = { x: t.clientX, y: t.clientY, moved: false };
+        }
+
+        function onTouchMove(event) {
+            var t = event && event.touches && event.touches[0];
+            if (!t || !lastTouch) return;
+            if (Math.abs(t.clientX - lastTouch.x) > 12 || Math.abs(t.clientY - lastTouch.y) > 12) {
+                lastTouch.moved = true;
+            }
+        }
+
+        function onStartEvent(event) {
+            var target = event && event.target;
+            if (target && target.nodeType === 3) target = target.parentElement;
+            if (!target || typeof target.closest !== 'function') return;
+            var startEl = null;
+            try { startEl = target.closest('#start'); } catch (_) {}
+            if (!startEl) return;
+            if (event.type === 'touchend') {
+                if (!lastTouch || lastTouch.moved) { lastTouch = null; return; }
+                lastTouch = null;
+            }
+            if (typeof getPre() !== 'function') return;
+            invokePre(startEl, event);
+        }
+
+        function bindJq(startEl) {
+            var pre = getPre();
+            var jq = getJq();
+            if (typeof pre !== 'function' || !jq) return false;
+            try {
+                var $start = jq(startEl);
+                if (!$start || !$start.length) return false;
+                if (typeof jqHandler !== 'function') {
+                    jqHandler = function (event) {
+                        var actual = event && event.originalEvent ? event.originalEvent : event;
+                        if (typeof getPre() === 'function' && Date.now() - lastStartHandledAt >= 500) {
+                            invokePre(startEl, actual);
+                        }
+                        if (event) {
+                            try { event.preventDefault(); } catch (_) {}
+                            try { event.stopPropagation(); } catch (_) {}
+                        }
+                        return false;
+                    };
+                }
+                var onlyOurs = false;
+                try {
+                    var data = jq._data ? jq._data(startEl, 'events') : null;
+                    var tapList = data && data.tap ? data.tap : [];
+                    var clickList = data && data.click ? data.click : [];
+                    onlyOurs = tapList.length === 1 && clickList.length === 1 &&
+                        tapList[0] && tapList[0].handler === jqHandler &&
+                        clickList[0] && clickList[0].handler === jqHandler;
+                } catch (_) {}
+                if (!onlyOurs) {
+                    $start.off('tap').off('click');
+                    $start.on('tap', jqHandler).on('click', jqHandler);
+                }
+                return true;
+            } catch (_) {
+                return false;
+            }
+        }
+
+        function ensureConfirmWrapper() {
+            if (typeof confirmWrapper !== 'function') {
+                confirmWrapper = function () {
+                    var pre = getPre();
+                    if (typeof pre === 'function') return pre.apply(this, arguments);
+                    return undefined;
+                };
+            }
+            var current;
+            try { current = w.confirmEnterPop; } catch (_) {}
+            if (current !== confirmWrapper) {
+                try { w.confirmEnterPop = confirmWrapper; } catch (_) {}
+            }
+            return confirmWrapper;
+        }
+
+        function sync() {
+            var startEl = document.querySelector('#start');
+            if (startEl) {
+                try {
+                    if (startEl.getAttribute('aria-hidden') === 'true') startEl.removeAttribute('aria-hidden');
+                } catch (_) {}
+                bindJq(startEl);
+            }
+            ensureConfirmWrapper();
+        }
+
+        var api = {
+            read: read,
+            getPreEnter: getPre,
+            getJQuery: getJq,
+            invokePreEnter: function (startEl, event) {
+                return invokePre(startEl || document.querySelector('#start'), event || null);
+            },
+            sync: sync,
+            getConfirmWrapper: ensureConfirmWrapper
+        };
+        try {
+            Object.defineProperty(w, '__CX_PAGE_HELPER__', {
+                configurable: true,
+                enumerable: false,
+                get: function () { return api; },
+                set: function () {}
+            });
+        } catch (_) {
+            try { w.__CX_PAGE_HELPER__ = api; } catch (_) {}
+        }
+
+        ['click', 'tap', 'touchend'].forEach(function (type) {
+            try { w.addEventListener(type, onStartEvent, true); } catch (_) {}
+            try { document.addEventListener(type, onStartEvent, true); } catch (_) {}
+        });
+        try { document.addEventListener('touchstart', onTouchStart, true); } catch (_) {}
+        try { document.addEventListener('touchmove', onTouchMove, true); } catch (_) {}
+
+        try { w.setInterval(sync, 250); } catch (_) {}
+        try { document.addEventListener('DOMContentLoaded', sync, true); } catch (_) {}
+        try { w.addEventListener('load', sync, true); } catch (_) {}
+        try { w.addEventListener('popstate', sync, true); } catch (_) {}
+        try { w.addEventListener('hashchange', sync, true); } catch (_) {}
+        sync();
+    }
+
+    function injectPageContextHelper() {
+        if (getPageHelper()) return true;
+        var target = null;
+        try { target = document.head || document.documentElement || document.body; } catch (_) {}
+        if (!target || typeof document.createElement !== 'function') return false;
+        var src = '(' + pageContextHelper.toString() + ')();';
+        try {
+            var script = document.createElement('script');
+            script.textContent = src;
+            target.appendChild(script);
+            if (script.parentNode) script.parentNode.removeChild(script);
+        } catch (_) {}
+        if (getPageHelper()) return true;
+        try {
+            if (PAGE_WIN && typeof PAGE_WIN.eval === 'function') {
+                PAGE_WIN.eval(src);
+            }
+        } catch (_) {}
+        return !!getPageHelper();
+    }
+
+    function getPageBinding(name) {
+        if (!PAGE_IDENTIFIER_RE.test(String(name || ''))) return undefined;
+        let value;
+        let fallback;
+        try {
+            value = PAGE_WIN[name];
+            if (value !== undefined && value !== null) return value;
+            fallback = value;
+        } catch (_) {}
+        const helper = getPageHelper();
+        if (helper && typeof helper.read === 'function') {
+            try {
+                value = helper.read(name);
+                if (value !== undefined && value !== null) return value;
+                if (value === null) fallback = null;
+            } catch (_) {}
+        }
+        try {
+            if (PAGE_WIN && typeof PAGE_WIN.eval === 'function') {
+                value = PAGE_WIN.eval('(typeof ' + name + ' !== "undefined" ? ' + name + ' : undefined)');
+                if (value !== undefined && value !== null) return value;
+            }
+        } catch (_) {}
+        try {
+            if (PAGE_WIN && typeof PAGE_WIN.Function === 'function') {
+                const reader = PAGE_WIN.Function('return (typeof ' + name + ' !== "undefined") ? ' + name + ' : undefined;');
+                if (typeof reader === 'function') {
+                    value = reader();
+                    if (value !== undefined && value !== null) return value;
+                }
+            }
+        } catch (_) {}
+        return fallback;
+    }
+
+    function getPageJQuery() {
+        const jq = getPageBinding('$');
+        if (typeof jq === 'function') return jq;
+        const jQuery = getPageBinding('jQuery');
+        return typeof jQuery === 'function' ? jQuery : null;
+    }
+
+    function getJsBridgeCandidate() {
+        const bridge = getPageBinding('jsBridge');
+        if (bridge && (typeof bridge === 'object' || typeof bridge === 'function')) return bridge;
+        try {
+            if (PAGE_WIN.jscontext && PAGE_WIN.jscontext.jsBridge) return PAGE_WIN.jscontext.jsBridge;
+        } catch (_) {}
+        try {
+            if (PAGE_WIN.jsContext && PAGE_WIN.jsContext.jsBridge) return PAGE_WIN.jsContext.jsBridge;
+        } catch (_) {}
+        return null;
+    }
+
+    function getAndroidBridgeCandidate() {
+        const bridge = getPageBinding('androidjsbridge');
+        return bridge && (typeof bridge === 'object' || typeof bridge === 'function') ? bridge : null;
+    }
+
     // ============================================================
     // 0.1 端侧签名与 SSO 加密原语（RSA-1024 / PKCS#1 v1.5 / SHA-256 / MD5）
     // ============================================================
-    const CX_SSO_URL = 'https://sso.chaoxing.com/apis/login/userLogin4Uname.do?_from=passport';
+    const CX_SSO_URLS = [
+        'https://sso.chaoxing.com/apis/login/userLogin4Uname.do?_from=passport',
+        'https://sso.chaoxing.com/apis/login/userLogin.do'
+    ];
+    const CX_SSO_URL = CX_SSO_URLS[0];
     const CX_APP_PRIV_N_HEX = 'a2894fc63143c3781cfb111092b4ea4e3e8adb7ac3209b34450de4434d517d17143fffb14c2f335d957c4f40373f50336acb86dc054cce96fd3289cde195db3636fba1c62b792cbd1f5c6376c47279b82110d0cc308efacae1ab49fa1d151776b8e9f12548988a30cd344fbec438882adfc77bcec845cce0d9fa461e1294c28b';
     const CX_APP_PRIV_D_HEX = '7411dcbf2b153a34bf7567a54f2f1517d53ff22683cbf829e69a5a04d9e5349053acb45b178da97fce2d9ca6be0d5fa7a83f39ca4b9aa2f95e4d45ed99881ba73f84a237a599be4c182f85c2641125b2d756dffa9d578156b4282d06aa5a71f39a9bd753f9dd2adab0389db6e95ce5a120260a7da0411be0bc20f6467d9461d1';
     const CX_RSA_PRIV_N = BigInt('0x' + CX_APP_PRIV_N_HEX);
@@ -642,7 +955,7 @@
             device_id: getOrCreateDeviceUniqueId(),
             oaid: '',
             cdid: '',
-            time_stamp: String(Date.now())
+            time_stamp: Date.now()
         };
     }
 
@@ -700,7 +1013,7 @@
     function summarizeSsoResponse(text, obj) {
         if (obj && typeof obj === 'object') {
             const parts = [];
-            ['result', 'status', 'errorCode', 'errorMsg', 'message'].forEach(function (k) {
+            ['result', 'status', 'errorCode', 'errorMsg', 'message', 'msg'].forEach(function (k) {
                 if (obj[k] != null && typeof obj[k] !== 'object') parts.push(k + '=' + String(obj[k]).slice(0, 80));
             });
             if (parts.length) return parts.join(', ');
@@ -735,18 +1048,29 @@
             });
         }
         if (typeof GM !== 'undefined' && GM && typeof GM.xmlHttpRequest === 'function') {
-            return Promise.resolve(GM.xmlHttpRequest(options));
+            return new Promise(function (resolve, reject) {
+                try {
+                    const ret = GM.xmlHttpRequest(Object.assign({}, options, {
+                        onload: function (res) { resolve(res); },
+                        onerror: function () { reject(new Error('GM.xmlHttpRequest 网络错误')); },
+                        ontimeout: function () { reject(new Error('GM.xmlHttpRequest 请求超时')); }
+                    }));
+                    if (ret && typeof ret.then === 'function') ret.then(resolve, reject);
+                } catch (e) {
+                    reject(e);
+                }
+            });
         }
         return Promise.reject(new Error('GM_xmlhttpRequest 不可用'));
     }
 
-    function fetchSsoClientId(body) {
+    function fetchSsoClientId(url, body) {
         const fetchFn = (typeof fetch === 'function')
             ? fetch
             : (PAGE_WIN && typeof PAGE_WIN.fetch === 'function' ? PAGE_WIN.fetch.bind(PAGE_WIN) : null);
         if (!fetchFn) return Promise.reject(new Error('浏览器不支持 fetch'));
         log('[SSO] 使用 fetch 回退（需要跨域与 Cookie 支持）');
-        return fetchFn(CX_SSO_URL, {
+        return fetchFn(url, {
             method: 'POST',
             credentials: 'include',
             headers: {
@@ -773,29 +1097,50 @@
             'Accept': 'application/json, text/plain, */*'
         };
         if (runtime.spoofUa) headers['User-Agent'] = runtime.spoofUa;
-        log('[SSO] 正在用当前会话换取 cid/sc...');
-        return gmXhrRequest({
-            method: 'POST',
-            url: CX_SSO_URL,
-            headers: headers,
-            data: body,
-            timeout: 15000,
-            withCredentials: true
-        }).then(function (res) {
-            const status = res && typeof res.status === 'number' ? res.status : 0;
-            const text = res && typeof res.responseText === 'string' ? res.responseText : '';
-            if (status && (status < 200 || status >= 300)) {
-                throw new Error('SSO HTTP ' + status);
+        function attemptGm(url) {
+            return gmXhrRequest({
+                method: 'POST',
+                url: url,
+                headers: headers,
+                data: body,
+                timeout: 15000,
+                withCredentials: true
+            }).then(function (res) {
+                const status = res && typeof res.status === 'number' ? res.status : 0;
+                const text = res
+                    ? (typeof res.responseText === 'string' ? res.responseText : (typeof res.response === 'string' ? res.response : ''))
+                    : '';
+                if (status && (status < 200 || status >= 300)) {
+                    throw new Error('SSO HTTP ' + status);
+                }
+                return extractClientIdFromSsoText(text);
+            });
+        }
+        function attemptUrl(url) {
+            log('[SSO] 正在用当前会话换取 cid/sc: ' + url);
+            return attemptGm(url).catch(function (gmErr) {
+                const gmMsg = gmErr && gmErr.message ? gmErr.message : String(gmErr);
+                log('[SSO] GM 请求失败（' + gmMsg + '），尝试 fetch 回退');
+                return fetchSsoClientId(url, body).catch(function (fetchErr) {
+                    const fetchMsg = fetchErr && fetchErr.message ? fetchErr.message : String(fetchErr);
+                    throw new Error('GM: ' + gmMsg + '；fetch: ' + fetchMsg);
+                });
+            });
+        }
+        const errors = [];
+        let idx = 0;
+        function next() {
+            if (idx >= CX_SSO_URLS.length) {
+                return Promise.reject(new Error('SSO 全部接口失败: ' + errors.join(' | ')));
             }
-            return extractClientIdFromSsoText(text);
-        }).catch(function (err) {
-            const msg = err && err.message ? err.message : String(err);
-            if (!/^SSO (HTTP|响应)/.test(msg)) {
-                log('[SSO] GM 请求失败，尝试 fetch 回退');
-                return fetchSsoClientId(body);
-            }
-            throw err;
-        });
+            const url = CX_SSO_URLS[idx++];
+            return attemptUrl(url).catch(function (err) {
+                const msg = err && err.message ? err.message : String(err);
+                errors.push(url + ' => ' + msg);
+                return next();
+            });
+        }
+        return next();
     }
 
     function decryptClientId(clientId) {
@@ -932,23 +1277,31 @@
         let data = payload.data;
         if (typeof data === 'string') data = parseJsonSafe(data);
         if (!data || typeof data !== 'object' || Array.isArray(data)) data = null;
-        const typeFlag = payload.typeFlag == null ? '' : String(payload.typeFlag);
+        let typeFlag = '';
+        if (payload.typeFlag !== null && payload.typeFlag !== undefined) {
+            if (typeof payload.typeFlag === 'string') typeFlag = payload.typeFlag;
+            else if (typeof payload.typeFlag === 'object') {
+                try { typeFlag = JSON.stringify(payload.typeFlag); } catch (_) { typeFlag = String(payload.typeFlag); }
+            } else {
+                typeFlag = String(payload.typeFlag);
+            }
+        }
         return { data: data, typeFlag: typeFlag };
     }
 
     function computeSignToken(data, paramToken, cxtime, cxcid, sc) {
-        const map = {};
-        map.paramToken = String(paramToken);
+        const map = Object.create(null);
         Object.keys(data).forEach(function (k) {
             map[k] = plainString(data[k]);
         });
+        map.paramToken = String(paramToken);
         map.cxtime = String(cxtime);
         map.cxcid = String(cxcid);
         const keys = sortedKeys(map);
         let plain = '';
         for (let i = 0; i < keys.length; i++) {
             const k = keys[i];
-            plain += k + (map[k] == null ? '' : String(map[k]));
+            plain += k + (map[k] == null ? '' : map[k]);
         }
         plain += String(sc);
         return md5(plain);
@@ -983,7 +1336,7 @@
             if (IS_TOP && !uiState.collapsed) renderBody();
             return {
                 success: true,
-                result: 0,
+                result: 1,
                 typeFlag: normalized.typeFlag,
                 cxcid: cxcid,
                 cxtime: cxtime,
@@ -1004,16 +1357,29 @@
         return { success: true, result: 0 };
     }
 
-    function emitBridgeResponse(bridge, name, response) {
+    function emitBridgeResponse(bridge, name, response, attempt) {
+        attempt = attempt || 0;
         console.log('[响应]', name, response);
         log('[响应] ' + name + ' result=' + (response && response.result != null ? response.result : 'ok'));
         const targets = [];
-        if (bridge && typeof bridge.trigger === 'function') targets.push(bridge);
-        if (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function' && targets.indexOf(PAGE_WIN.jsBridge) === -1) {
-            targets.push(PAGE_WIN.jsBridge);
+        const candidates = [
+            bridge,
+            runtime.bridge,
+            getJsBridgeCandidate(),
+            PAGE_WIN.jsBridge
+        ];
+        for (let i = 0; i < candidates.length; i++) {
+            const candidate = candidates[i];
+            if (candidate && typeof candidate.trigger === 'function' && targets.indexOf(candidate) === -1) {
+                targets.push(candidate);
+            }
         }
         if (!targets.length) {
-            log('[响应] 未找到 trigger，无法回调 ' + name);
+            if (attempt < 20) {
+                setTimeout(function () { emitBridgeResponse(bridge, name, response, attempt + 1); }, 100);
+            } else {
+                log('[响应] 未找到 trigger，无法回调 ' + name);
+            }
             return;
         }
         try {
@@ -1029,7 +1395,7 @@
     function handleBridgeNotification(name, userInfo, bridge) {
         console.log('[发送]', name, userInfo);
         log('[发送] ' + name);
-        const targetBridge = bridge || (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function' ? PAGE_WIN.jsBridge : null);
+        const targetBridge = bridge || runtime.bridge || getJsBridgeCandidate() || (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function' ? PAGE_WIN.jsBridge : null);
         if (name === 'CLIENT_FORM_SIGN') {
             makeSignResponse(userInfo).then(function (response) {
                 emitBridgeResponse(targetBridge, name, response);
@@ -1177,24 +1543,73 @@
     // ============================================================
     // 2. 验证码回调
     // ============================================================
-    function installCaptchaCallback() {
-        PAGE_WIN.cx_captcha_function = function (data) {
-            console.log('[验证码回调]', data);
-            log('[验证码回调] ' + JSON.stringify(data));
-            if (data && data.result === true && data.extraData) {
-                try {
-                    var extra = JSON.parse(data.extraData);
-                    console.log('验证码通过，validate:', extra.validate);
-                    PAGE_WIN._captchaValidate = extra.validate;
-                    log('验证码通过，validate=' + extra.validate);
-                } catch (e) {
-                    log('验证码 extraData 解析失败: ' + e);
+    function ensureCaptchaHook() {
+        if (typeof runtime.captchaWrapper !== 'function') {
+            runtime.captchaWrapper = function (data) {
+                console.log('[验证码回调]', data);
+                try { log('[验证码回调] ' + JSON.stringify(data)); } catch (_) {}
+                if (data && data.result === true && data.extraData) {
+                    try {
+                        var extra = typeof data.extraData === 'string' ? JSON.parse(data.extraData) : data.extraData;
+                        var validate = extra && extra.validate ? String(extra.validate) : '';
+                        if (validate) {
+                            runtime.captchaValidate = validate;
+                            PAGE_WIN._captchaValidate = validate;
+                            console.log('验证码通过，validate:', validate);
+                            log('验证码通过，validate=' + validate);
+                        }
+                    } catch (e) {
+                        log('验证码 extraData 解析失败: ' + e);
+                    }
                 }
+                var original = runtime.captchaOriginal;
+                if (typeof original === 'function' && original !== runtime.captchaWrapper) {
+                    try { return original.apply(this, arguments); } catch (e) {
+                        log('原验证码回调异常: ' + (e && e.message ? e.message : e));
+                    }
+                }
+                return undefined;
+            };
+        }
+
+        const wrapper = runtime.captchaWrapper;
+        let current = undefined;
+        try { current = PAGE_WIN.cx_captcha_function; } catch (_) {}
+        if (typeof current === 'function' && current !== wrapper) {
+            runtime.captchaOriginal = current;
+        }
+
+        let desc = null;
+        try { desc = Object.getOwnPropertyDescriptor(PAGE_WIN, 'cx_captcha_function'); } catch (_) {}
+        if (!desc || desc.get !== wrapper) {
+            try {
+                Object.defineProperty(PAGE_WIN, 'cx_captcha_function', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return wrapper; },
+                    set: function (val) {
+                        if (typeof val === 'function' && val !== wrapper) {
+                            runtime.captchaOriginal = val;
+                        }
+                    }
+                });
+            } catch (_) {
+                try { PAGE_WIN.cx_captcha_function = wrapper; } catch (_) {}
             }
-        };
-        runtime.captchaHooked = true;
-        reportStateToTop();
-        log('验证码回调 cx_captcha_function 已注册');
+        }
+
+        let hooked = false;
+        try { hooked = PAGE_WIN.cx_captcha_function === wrapper; } catch (_) {}
+        if (runtime.captchaHooked !== hooked) {
+            runtime.captchaHooked = hooked;
+            reportStateToTop();
+            if (hooked) log('验证码回调 cx_captcha_function 已接管并持续保持');
+        }
+        return hooked;
+    }
+
+    function installCaptchaCallback() {
+        ensureCaptchaHook();
     }
 
     // ============================================================
@@ -1210,79 +1625,60 @@
     }
 
     function patchBridgeForInputMethod(bridge) {
-        if (!bridge || typeof bridge !== 'object' || bridge.__limitKeyboardPatched) return;
-        bridge.__limitKeyboardPatched = true;
+        if (!bridge || (typeof bridge !== 'object' && typeof bridge !== 'function')) return;
 
-        // 3.1 拦截 trigger：凡是对 CLIENT_LIMIT_KEYBOARD / CLIENT_SCREEN_MONITOR_STATUS 的回包，规整为通过值
-        var origTrigger = bridge.trigger;
-        if (typeof origTrigger === 'function') {
-            bridge.trigger = function (name, payload) {
+        var currentTrigger = bridge.trigger;
+        if (typeof currentTrigger === 'function' && currentTrigger !== bridge.__cxWrappedTrigger) {
+            var origTrigger = currentTrigger;
+            var wrappedTrigger = function (name, payload) {
                 if (isExamOrTargetPage() && payload && typeof payload === 'object') {
                     if (name === 'CLIENT_LIMIT_KEYBOARD') {
                         payload = Object.assign({}, payload, { result: 1 });
-                        log('输入法检测回包已规整为 result=1');
                     }
                     if (name === 'CLIENT_SCREEN_MONITOR_STATUS') {
                         payload = Object.assign({}, payload, { result: 1, status: 1 });
-                        log('录屏状态回包已规整为 result=1, status=1');
                     }
                 }
                 return origTrigger.call(this, name, payload);
             };
+            try {
+                bridge.trigger = wrappedTrigger;
+                if (bridge.trigger === wrappedTrigger) {
+                    bridge.__cxWrappedTrigger = wrappedTrigger;
+                    bridge.__cxOrigTrigger = origTrigger;
+                }
+            } catch (_) {}
         }
 
-        // 3.2 包裹 bind：页面注册 CLIENT_LIMIT_KEYBOARD 回调后，主动补发一次通过值
-        var origBind = bridge.bind;
-        if (typeof origBind === 'function') {
-            bridge.bind = function (name, callback) {
+        var currentBind = bridge.bind;
+        if (typeof currentBind === 'function' && currentBind !== bridge.__cxWrappedBind) {
+            var origBind = currentBind;
+            var wrappedBind = function (name) {
                 var ret = origBind.apply(this, arguments);
-                if (isExamOrTargetPage() && name === 'CLIENT_LIMIT_KEYBOARD' && typeof origTrigger === 'function') {
+                if (isExamOrTargetPage() && name === 'CLIENT_LIMIT_KEYBOARD') {
                     var self = this;
                     setTimeout(function () {
                         try {
-                            origTrigger.call(self, name, { result: 1 });
-                            log('已在 bind 后主动补发 CLIENT_LIMIT_KEYBOARD 通过值');
-                        } catch (e) {}
+                            if (self && typeof self.trigger === 'function') {
+                                self.trigger('CLIENT_LIMIT_KEYBOARD', { result: 1 });
+                            }
+                        } catch (_) {}
                     }, 0);
                 }
                 return ret;
             };
+            try {
+                bridge.bind = wrappedBind;
+                if (bridge.bind === wrappedBind) {
+                    bridge.__cxWrappedBind = wrappedBind;
+                }
+            } catch (_) {}
         }
     }
 
     function installInputMethodBypass() {
         if (PAGE_WIN.__CX_INPUT_METHOD_BYPASS__) return;
         PAGE_WIN.__CX_INPUT_METHOD_BYPASS__ = true;
-
-        // 尝试立即 patch 现有的桥
-        patchBridgeForInputMethod(PAGE_WIN.jsBridge);
-        patchBridgeForInputMethod(PAGE_WIN.androidjsbridge);
-
-        // 轮询等待桥对象挂载（document-start 时可能尚未创建）
-        var tick = function () {
-            patchBridgeForInputMethod(PAGE_WIN.jsBridge);
-            patchBridgeForInputMethod(PAGE_WIN.androidjsbridge);
-        };
-        tick();
-        var timer = setInterval(tick, 200);
-        setTimeout(function () { clearInterval(timer); }, 30000);
-
-        // 如果后续 JS 重新赋值了 jsBridge，通过属性拦截再次 patch
-        try {
-            var currentBridge = PAGE_WIN.jsBridge;
-            Object.defineProperty(PAGE_WIN, 'jsBridge', {
-                configurable: true,
-                enumerable: true,
-                get() { return currentBridge; },
-                set(val) {
-                    currentBridge = val;
-                    if (val && typeof val === 'object') {
-                        patchBridgeForInputMethod(val);
-                    }
-                }
-            });
-        } catch (e) {}
-
         runtime.inputMethodBypassed = true;
         reportStateToTop();
         log('输入法检测绕过模块已安装（仅考试页生效）');
@@ -1292,46 +1688,133 @@
     // 4. JSBridge Hook（核心：postNotification -> trigger）
     // ============================================================
     function hookJsBridgeInstance(bridge) {
-        if (!bridge || typeof bridge !== 'object' || bridge.__cxExactHooked) return;
-        bridge.__cxExactHooked = true;
+        if (!bridge || (typeof bridge !== 'object' && typeof bridge !== 'function')) return false;
 
         patchBridgeForInputMethod(bridge);
 
-        try {
-            bridge.postNotification = function (name, userInfo) {
+        let ourPost = null;
+        try { ourPost = bridge.__cxExactPostHook; } catch (_) {}
+        if (typeof ourPost !== 'function') {
+            ourPost = function (name, userInfo) {
                 handleBridgeNotification(name, userInfo, bridge);
             };
-            bridge.__cxPostNotificationHooked = true;
-        } catch (e) {
-            log('JSBridge postNotification Hook 失败: ' + (e && e.message ? e.message : e));
+            ourPost.__cxExactHook = true;
+            try { bridge.__cxExactPostHook = ourPost; } catch (_) {}
+        }
+
+        let postHooked = false;
+        try { postHooked = bridge.postNotification === ourPost; } catch (_) {}
+        if (!postHooked) {
+            try {
+                Object.defineProperty(bridge, 'postNotification', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return ourPost; },
+                    set: function () {}
+                });
+            } catch (_) {
+                try { bridge.postNotification = ourPost; } catch (_) {}
+            }
+            try { postHooked = bridge.postNotification === ourPost; } catch (_) {}
+        }
+
+        if (!postHooked) {
+            const proto = Object.getPrototypeOf(bridge);
+            if (proto && proto !== Object.prototype) {
+                let protoPost = null;
+                try { protoPost = proto.postNotification; } catch (_) {}
+                if (typeof protoPost === 'function' && protoPost.__cxBridgeProtoHook) {
+                    try { postHooked = bridge.postNotification === protoPost; } catch (_) {}
+                } else if (typeof protoPost === 'function') {
+                    const protoHook = function (name, userInfo) {
+                        handleBridgeNotification(name, userInfo, this);
+                    };
+                    protoHook.__cxBridgeProtoHook = true;
+                    try {
+                        Object.defineProperty(proto, 'postNotification', {
+                            configurable: true,
+                            writable: true,
+                            value: protoHook
+                        });
+                        try { postHooked = bridge.postNotification === protoHook; } catch (_) {}
+                    } catch (_) {}
+                }
+            }
+        }
+
+        if (!postHooked) {
+            const now = Date.now();
+            if (!runtime.lastBridgeErrorLogAt || now - runtime.lastBridgeErrorLogAt > 5000) {
+                runtime.lastBridgeErrorLogAt = now;
+                log('JSBridge postNotification Hook 尚未生效，将继续重试');
+            }
         }
 
         try {
-            Object.defineProperty(bridge, 'device', {
-                configurable: true,
-                enumerable: true,
-                get: function () { return 'android'; },
-                set: function () {}
-            });
+            let deviceOk = false;
+            const desc = Object.getOwnPropertyDescriptor(bridge, 'device');
+            if (desc && typeof desc.get === 'function') {
+                try { deviceOk = desc.get.call(bridge) === 'android'; } catch (_) {}
+            }
+            if (!deviceOk) {
+                Object.defineProperty(bridge, 'device', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return 'android'; },
+                    set: function () {}
+                });
+            }
         } catch (_) {
             try { bridge.device = 'android'; } catch (_) {}
         }
 
-        const origSetDevice = bridge.setDevice;
         try {
-            if (typeof origSetDevice === 'function') {
-                bridge.setDevice = function () {
-                    try { origSetDevice.call(this, 'android'); } catch (_) {}
-                    return undefined;
+            const currentSetDevice = bridge.setDevice;
+            if (typeof currentSetDevice === 'function' && currentSetDevice !== bridge.__cxSetDeviceWrapper) {
+                const origSetDevice = currentSetDevice;
+                const setDeviceWrapper = function () {
+                    let readyAvailable = false;
+                    try { readyAvailable = typeof getPageBinding('_jsBridgeReady') === 'function'; } catch (_) {}
+                    let result;
+                    try { result = origSetDevice.call(this, 'android'); } catch (_) {}
+                    try { this.device = 'android'; } catch (_) {}
+                    if (readyAvailable) {
+                        try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
+                    }
+                    return result;
                 };
+                setDeviceWrapper.__cxOrig = origSetDevice;
+                bridge.setDevice = setDeviceWrapper;
+                if (bridge.setDevice === setDeviceWrapper) {
+                    bridge.__cxSetDeviceWrapper = setDeviceWrapper;
+                    bridge.__cxOrigSetDevice = origSetDevice;
+                }
+            }
+            let readyAvailable = false;
+            try { readyAvailable = typeof getPageBinding('_jsBridgeReady') === 'function'; } catch (_) {}
+            if (readyAvailable && typeof bridge.setDevice === 'function' && bridge.__cxReadyCallbackInvoked !== true) {
+                try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
                 bridge.setDevice('android');
+            } else {
+                try {
+                    if (!bridge.isReady) bridge.isReady = true;
+                } catch (_) {}
             }
         } catch (_) {}
 
-        runtime.jsvBridgeHooked = true;
-        reportStateToTop();
-        if (IS_TOP && !uiState.collapsed) renderBody();
-        log('JSBridge Hook 已安装 (android, postNotification -> trigger)');
+        const changed = runtime.bridge !== bridge || runtime.jsvBridgeHooked !== postHooked || bridge.__cxExactHooked !== true;
+        try { bridge.__cxExactHooked = true; } catch (_) {}
+        try { bridge.__cxPostNotificationHooked = postHooked; } catch (_) {}
+        runtime.bridge = bridge;
+        runtime.jsvBridgeHooked = postHooked;
+        if (changed) {
+            reportStateToTop();
+            if (IS_TOP && !uiState.collapsed) renderBody();
+            log(postHooked
+                ? 'JSBridge Hook 已稳定接管 (android, postNotification -> trigger)'
+                : '已定位 jsBridge，但 postNotification 暂未接管完成');
+        }
+        return postHooked;
     }
 
     function androidBridgePostNotification(name, payload) {
@@ -1340,87 +1823,129 @@
             const parsed = parseJsonSafe(payload);
             if (parsed !== null) parsedPayload = parsed;
         }
-        let target = null;
-        try { target = PAGE_WIN.jsBridge; } catch (_) {}
-        if (target && target.__cxPostNotificationHooked && typeof target.postNotification === 'function') {
-            return target.postNotification(name, parsedPayload);
+        let target = runtime.bridge || getJsBridgeCandidate();
+        if (!target) {
+            try { target = PAGE_WIN.jsBridge; } catch (_) {}
         }
         handleBridgeNotification(name, parsedPayload, target);
     }
 
     function createAndroidJsBridgeShim() {
-        return { postNotification: androidBridgePostNotification };
+        return { postNotification: androidBridgePostNotification, __cxAndroidPostHooked: true };
     }
 
     function hookAndroidJsBridgeInstance(obj) {
-        if (!obj || typeof obj !== 'object') return false;
-        if (obj.__cxAndroidPostHooked) return true;
-        try {
-            obj.postNotification = androidBridgePostNotification;
-            obj.__cxAndroidPostHooked = true;
+        if (!obj || (typeof obj !== 'object' && typeof obj !== 'function')) return false;
+        let ok = false;
+        try { ok = obj.postNotification === androidBridgePostNotification; } catch (_) {}
+        if (ok) {
+            try { obj.__cxAndroidPostHooked = true; } catch (_) {}
             return true;
-        } catch (_) {
-            return false;
         }
+        try {
+            Object.defineProperty(obj, 'postNotification', {
+                configurable: true,
+                enumerable: true,
+                get: function () { return androidBridgePostNotification; },
+                set: function () {}
+            });
+        } catch (_) {
+            try { obj.postNotification = androidBridgePostNotification; } catch (_) { return false; }
+        }
+        try { ok = obj.postNotification === androidBridgePostNotification; } catch (_) {}
+        if (ok) {
+            try { obj.__cxAndroidPostHooked = true; } catch (_) {}
+        }
+        return ok;
     }
 
-    function installJsBridgeHookExact() {
-        if (PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__) return;
-        PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__ = true;
+    function ensureAndroidBridgeAccessor() {
+        let currentAndroid = getAndroidBridgeCandidate();
+        if (!currentAndroid || !hookAndroidJsBridgeInstance(currentAndroid)) {
+            currentAndroid = runtime.androidBridge;
+        }
+        if (!currentAndroid || !hookAndroidJsBridgeInstance(currentAndroid)) {
+            currentAndroid = createAndroidJsBridgeShim();
+        }
+        runtime.androidBridge = currentAndroid;
 
-        let current = PAGE_WIN.jsBridge;
-        if (current) hookJsBridgeInstance(current);
+        let desc = null;
+        try { desc = Object.getOwnPropertyDescriptor(PAGE_WIN, 'androidjsbridge'); } catch (_) {}
+        if (!desc || typeof desc.get !== 'function' || !desc.get.__cxAndroidAccessor) {
+            try {
+                let held = currentAndroid;
+                const getter = function () { return held; };
+                getter.__cxAndroidAccessor = true;
+                Object.defineProperty(PAGE_WIN, 'androidjsbridge', {
+                    configurable: true,
+                    enumerable: true,
+                    get: getter,
+                    set: function (val) {
+                        if (val && (typeof val === 'object' || typeof val === 'function') && hookAndroidJsBridgeInstance(val)) {
+                            held = val;
+                        } else {
+                            held = createAndroidJsBridgeShim();
+                        }
+                        runtime.androidBridge = held;
+                    }
+                });
+            } catch (_) {}
+        }
+        return runtime.androidBridge;
+    }
 
+    function ensureJsBridgeWindowAccessor() {
+        let desc = null;
+        try { desc = Object.getOwnPropertyDescriptor(PAGE_WIN, 'jsBridge'); } catch (_) {}
+        if (desc && typeof desc.get === 'function') return;
+        let held = getJsBridgeCandidate();
         try {
+            const getter = function () { return held; };
+            getter.__cxBridgeAccessor = true;
             Object.defineProperty(PAGE_WIN, 'jsBridge', {
                 configurable: true,
                 enumerable: true,
-                get() { return current; },
-                set(val) {
-                    current = val;
-                    if (val && typeof val === 'object') {
+                get: getter,
+                set: function (val) {
+                    held = val;
+                    if (val && (typeof val === 'object' || typeof val === 'function')) {
                         hookJsBridgeInstance(val);
                     }
                 }
             });
-        } catch (e) {}
+        } catch (_) {}
+    }
 
-        let currentAndroid = PAGE_WIN.androidjsbridge;
-        if (!currentAndroid || typeof currentAndroid !== 'object' || !hookAndroidJsBridgeInstance(currentAndroid)) {
-            currentAndroid = createAndroidJsBridgeShim();
-            currentAndroid.__cxAndroidPostHooked = true;
+    function ensureJsBridgeHooksNow() {
+        ensureAndroidBridgeAccessor();
+        ensureJsBridgeWindowAccessor();
+        const bridge = getJsBridgeCandidate();
+        if (bridge) hookJsBridgeInstance(bridge);
+        const ab = getAndroidBridgeCandidate();
+        if (ab) {
+            if (hookAndroidJsBridgeInstance(ab)) {
+                runtime.androidBridge = ab;
+            } else {
+                ensureAndroidBridgeAccessor();
+            }
         }
-        try {
-            Object.defineProperty(PAGE_WIN, 'androidjsbridge', {
-                configurable: true,
-                enumerable: true,
-                get() { return currentAndroid; },
-                set(val) {
-                    if (val && typeof val === 'object') {
-                        currentAndroid = val;
-                        if (!hookAndroidJsBridgeInstance(currentAndroid)) {
-                            currentAndroid = createAndroidJsBridgeShim();
-                            currentAndroid.__cxAndroidPostHooked = true;
-                        }
-                    } else {
-                        currentAndroid = createAndroidJsBridgeShim();
-                        currentAndroid.__cxAndroidPostHooked = true;
-                    }
-                }
-            });
-        } catch (e) {}
+        return !!(bridge && runtime.jsvBridgeHooked);
+    }
 
-        const poll = setInterval(function () {
-            if (PAGE_WIN.jsBridge && !PAGE_WIN.jsBridge.__cxExactHooked) {
-                current = PAGE_WIN.jsBridge;
-                hookJsBridgeInstance(current);
-            }
-            const ab = PAGE_WIN.androidjsbridge;
-            if (ab && typeof ab === 'object' && !ab.__cxAndroidPostHooked) {
-                hookAndroidJsBridgeInstance(ab);
-            }
-        }, 100);
-        setTimeout(function () { clearInterval(poll); }, 30000);
+    function installJsBridgeHookExact() {
+        ensureJsBridgeHooksNow();
+        if (PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__) return;
+        PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__ = true;
+        if (!PAGE_WIN.__CX_JSBRIDGE_FAST_POLL__) {
+            PAGE_WIN.__CX_JSBRIDGE_FAST_POLL__ = true;
+            let fastTicks = 0;
+            const fastPoll = setInterval(function () {
+                ensureJsBridgeHooksNow();
+                fastTicks++;
+                if (fastTicks >= 300) clearInterval(fastPoll);
+            }, 100);
+            setTimeout(ensureJsBridgeHooksNow, 0);
+        }
     }
 
     // ============================================================
@@ -1448,61 +1973,222 @@
         setInterval(clean, 1000);
     }
 
-    function applyVersionBypassExact() {
-        if (runtime.versionBypassed) return true;
-        if (!PAGE_WIN.$ || typeof PAGE_WIN.$ !== 'function') return false;
-        if (typeof PAGE_WIN.preEnter !== 'function') return false;
+    function getStartElementFromEvent(event) {
+        let node = event && event.target;
+        if (node && node.nodeType === 3) node = node.parentElement;
+        if (!node || typeof node.closest !== 'function') return null;
+        try { return node.closest('#start'); } catch (_) { return null; }
+    }
 
-        var startDom = document.querySelector('#start');
-        if (!startDom) return false;
-
-        try {
-            sanitizeAriaHidden(startDom);
-
-            PAGE_WIN.confirmEnterPop = function () {
-                PAGE_WIN.preEnter();
-            };
-
-            var startBtn = PAGE_WIN.$("#start");
-            if (startBtn && startBtn.length > 0) {
-                startBtn.off('tap');
-                startBtn.off('click');
-                startBtn.on('tap', PAGE_WIN.preEnter);
-                startBtn.on('click', PAGE_WIN.preEnter);
-
-                startDom.removeAttribute('aria-hidden');
-                if (startDom.hasAttribute('tabindex')) {
-                    startDom.removeAttribute('tabindex');
-                }
-
-                runtime.versionBypassed = true;
-                runtime.versionWaiting = false;
-                log('入口页 Hook 已注入（含 APP 版本绕过），可以点击开始考试了');
-                reportStateToTop();
-                if (IS_TOP && !uiState.collapsed) renderBody();
-                return true;
+    function invokePreEnter(startEl, event, preFn) {
+        let pre = typeof preFn === 'function' ? preFn : getPageBinding('preEnter');
+        if (typeof pre !== 'function') {
+            const helper = getPageHelper();
+            if (helper && typeof helper.invokePreEnter === 'function') {
+                try {
+                    if (helper.invokePreEnter(startEl || document.querySelector('#start'), event || null)) {
+                        runtime.lastStartInvokeAt = Date.now();
+                        setVersionBypassed('已拦截 #start，直接调用 preEnter()');
+                        return true;
+                    }
+                } catch (_) {}
             }
-        } catch (e) {
-            log('版本绕过绑定异常: ' + e);
+            return false;
         }
-        return false;
+        runtime.lastStartInvokeAt = Date.now();
+        try { PAGE_WIN.__cxPageLastInvoke = runtime.lastStartInvokeAt; } catch (_) {}
+        try {
+            pre.apply(startEl || PAGE_WIN, [event]);
+            setVersionBypassed('已拦截 #start，直接调用 preEnter()');
+            return true;
+        } catch (err) {
+            log('调用 preEnter() 异常: ' + (err && err.message ? err.message : err));
+            return false;
+        }
+    }
+
+    function setVersionBypassed(logMessage) {
+        const changed = !runtime.versionBypassed || runtime.versionWaiting;
+        runtime.versionBypassed = true;
+        runtime.versionWaiting = false;
+        if (changed) {
+            if (logMessage) log(logMessage);
+            reportStateToTop();
+            if (IS_TOP && !uiState.collapsed) renderBody();
+        }
+    }
+
+    function handleStartGesture(event) {
+        const startEl = getStartElementFromEvent(event);
+        if (!startEl) return false;
+        let pre = getPageBinding('preEnter');
+        const helper = getPageHelper();
+        if (typeof pre !== 'function' && helper && typeof helper.getPreEnter === 'function') {
+            try { pre = helper.getPreEnter(); } catch (_) {}
+        }
+        if (typeof pre !== 'function') return false;
+        try { event.preventDefault(); } catch (_) {}
+        try { event.stopPropagation(); } catch (_) {}
+        try { if (typeof event.stopImmediatePropagation === 'function') event.stopImmediatePropagation(); } catch (_) {}
+        const now = Date.now();
+        let pageLast = 0;
+        try { pageLast = Number(PAGE_WIN.__cxPageLastInvoke) || 0; } catch (_) {}
+        if (now - Math.max(runtime.lastStartInvokeAt, pageLast) < 500) return true;
+        invokePreEnter(startEl, event, pre);
+        return true;
+    }
+
+    function installStartCapture() {
+        if (runtime.versionHookInstalled) return;
+        runtime.versionHookInstalled = true;
+        const handler = function (event) { handleStartGesture(event); };
+        ['click', 'tap'].forEach(function (type) {
+            try { PAGE_WIN.addEventListener(type, handler, true); } catch (_) {}
+            try { document.addEventListener(type, handler, true); } catch (_) {}
+        });
+    }
+
+    function bindJQueryStartFallback(startEl) {
+        if (!startEl) return false;
+        if (getPageHelper()) return false;
+        const jq = getPageJQuery();
+        if (!jq) return false;
+        try {
+            const $start = jq(startEl);
+            if (!$start || !$start.length) return false;
+            let jqHandler = runtime.jqStartHandler;
+            if (typeof jqHandler !== 'function') {
+                jqHandler = function (event) {
+                    const actual = event && event.originalEvent ? event.originalEvent : event;
+                    const pre = getPageBinding('preEnter');
+                    const now = Date.now();
+                    let pageLast = 0;
+                    try { pageLast = Number(PAGE_WIN.__cxPageLastInvoke) || 0; } catch (_) {}
+                    if (typeof pre === 'function' && now - Math.max(runtime.lastStartInvokeAt, pageLast) >= 500) {
+                        invokePreEnter(startEl, actual, pre);
+                    }
+                    try { event.preventDefault(); } catch (_) {}
+                    try { event.stopPropagation(); } catch (_) {}
+                    return false;
+                };
+                runtime.jqStartHandler = jqHandler;
+            }
+            let onlyOurs = false;
+            try {
+                const data = jq._data ? jq._data(startEl, 'events') : null;
+                const tapList = data && data.tap ? data.tap : [];
+                const clickList = data && data.click ? data.click : [];
+                onlyOurs = tapList.length === 1 && clickList.length === 1 &&
+                    tapList[0] && tapList[0].handler === jqHandler &&
+                    clickList[0] && clickList[0].handler === jqHandler;
+            } catch (_) {}
+            if (!onlyOurs) {
+                $start.off('tap').off('click');
+                $start.on('tap', jqHandler).on('click', jqHandler);
+            }
+            return true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function ensureConfirmEnterPopWrapper() {
+        const helper = getPageHelper();
+        if (helper) {
+            if (typeof helper.sync === 'function') {
+                try { helper.sync(); } catch (_) {}
+            }
+            let helperWrapper = null;
+            if (typeof helper.getConfirmWrapper === 'function') {
+                try { helperWrapper = helper.getConfirmWrapper(); } catch (_) {}
+            }
+            if (typeof helperWrapper === 'function') {
+                runtime.confirmWrapper = helperWrapper;
+                return helperWrapper;
+            }
+        }
+        let wrapper = runtime.confirmWrapper;
+        if (typeof wrapper !== 'function') {
+            wrapper = function () {
+                const pre = getPageBinding('preEnter');
+                if (typeof pre === 'function') return pre.apply(PAGE_WIN, arguments);
+                const original = runtime.confirmOriginal;
+                if (typeof original === 'function' && original !== wrapper) {
+                    return original.apply(this, arguments);
+                }
+                return undefined;
+            };
+            runtime.confirmWrapper = wrapper;
+        }
+        let current = undefined;
+        try { current = PAGE_WIN.confirmEnterPop; } catch (_) {}
+        if (typeof current === 'function' && current !== wrapper) {
+            runtime.confirmOriginal = current;
+        }
+        if (current === wrapper) return wrapper;
+        try { PAGE_WIN.confirmEnterPop = wrapper; } catch (_) {}
+        let applied = false;
+        try { applied = PAGE_WIN.confirmEnterPop === wrapper; } catch (_) {}
+        if (!applied) {
+            try {
+                Object.defineProperty(PAGE_WIN, 'confirmEnterPop', {
+                    configurable: true,
+                    enumerable: true,
+                    get: function () { return wrapper; },
+                    set: function (val) {
+                        if (typeof val === 'function' && val !== wrapper) {
+                            runtime.confirmOriginal = val;
+                        }
+                    }
+                });
+            } catch (_) {}
+        }
+        return wrapper;
+    }
+
+    function ensureVersionBypassHooked() {
+        let helper = getPageHelper();
+        if (!helper) {
+            injectPageContextHelper();
+            helper = getPageHelper();
+        }
+        installStartCapture();
+        if (helper && typeof helper.sync === 'function') {
+            try { helper.sync(); } catch (_) {}
+        }
+        ensureConfirmEnterPopWrapper();
+        let pre = getPageBinding('preEnter');
+        if (typeof pre !== 'function' && helper && typeof helper.getPreEnter === 'function') {
+            try { pre = helper.getPreEnter(); } catch (_) {}
+        }
+        if (typeof pre !== 'function') {
+            runtime.versionBypassed = false;
+            runtime.versionWaiting = true;
+            return false;
+        }
+        const startEl = document.querySelector('#start');
+        if (startEl) {
+            sanitizeAriaHidden(startEl);
+            bindJQueryStartFallback(startEl);
+        }
+        const ready = !!startEl;
+        if (ready) {
+            setVersionBypassed('入口页 Hook 已就绪（#start -> preEnter，APP 版本检测已绕过）');
+        }
+        return ready;
+    }
+
+    function applyVersionBypassExact() {
+        return ensureVersionBypassHooked();
     }
 
     function bypassAppVersionCheck(force) {
-        if (runtime.versionBypassed) return true;
-        if (applyVersionBypassExact()) return true;
-
-        runtime.versionWaiting = true;
-        if (force) log('等待 $ / preEnter / #start 就绪...');
-
-        if (bypassAppVersionCheck.__timer) return false;
-        bypassAppVersionCheck.__timer = setInterval(function () {
-            if (applyVersionBypassExact()) {
-                clearInterval(bypassAppVersionCheck.__timer);
-                bypassAppVersionCheck.__timer = null;
-            }
-        }, 300);
-        return false;
+        const ok = applyVersionBypassExact();
+        if (!ok) {
+            runtime.versionWaiting = true;
+            if (force) log('等待 preEnter / #start 就绪（持续检测中）...');
+        }
+        return ok;
     }
 
     // ============================================================
@@ -1587,14 +2273,24 @@
             }
         });
 
-        if (!out.courseId && PAGE_WIN.courseId) out.courseId = PAGE_WIN.courseId;
-        if (!out.classId && PAGE_WIN.classId) out.classId = PAGE_WIN.classId;
-        if (!out.taskrefId && (PAGE_WIN.taskrefId || PAGE_WIN.taskRefId || PAGE_WIN.taskrefid)) {
-            out.taskrefId = PAGE_WIN.taskrefId || PAGE_WIN.taskRefId || PAGE_WIN.taskrefid;
+        if (!out.courseId) {
+            const courseId = getPageBinding('courseId');
+            if (courseId) out.courseId = courseId;
         }
-        if (!out.taskrefId && PAGE_WIN.TestRelationInfo && typeof PAGE_WIN.TestRelationInfo === 'object') {
-            const keys = Object.keys(PAGE_WIN.TestRelationInfo);
-            if (keys.length > 0) out.taskrefId = keys[0];
+        if (!out.classId) {
+            const classId = getPageBinding('classId');
+            if (classId) out.classId = classId;
+        }
+        if (!out.taskrefId) {
+            const taskrefId = getPageBinding('taskrefId') || getPageBinding('taskRefId') || getPageBinding('taskrefid');
+            if (taskrefId) out.taskrefId = taskrefId;
+        }
+        if (!out.taskrefId) {
+            const testRelationInfo = getPageBinding('TestRelationInfo');
+            if (testRelationInfo && typeof testRelationInfo === 'object') {
+                const keys = Object.keys(testRelationInfo);
+                if (keys.length > 0) out.taskrefId = keys[0];
+            }
         }
 
         const allEls = document.querySelectorAll('[href], [dataurl], [data-url], [onclick]');
@@ -1769,9 +2465,10 @@
     }
 
     function applyProctoringBypassNow() {
-        if (runtime.proctoringBypassed) return true;
-        if (PAGE_WIN.editors && PAGE_WIN.editors.length) {
-            PAGE_WIN.editors.forEach(e => {
+        const firstApply = !runtime.proctoringBypassed;
+        const editors = getPageBinding('editors');
+        if (editors && editors.length) {
+            editors.forEach(e => {
                 const ue = e.ueditor;
                 if (ue) {
                     if (ue._listeners && ue._listeners['beforepaste']) ue._listeners['beforepaste'] = [];
@@ -1782,11 +2479,24 @@
                 }
             });
         }
+        const noops = runtime.proctorNoops || (runtime.proctorNoops = {});
         ['exitCountAndExitTip', 'switchScreenLog', 'switchScreenSuspendedWindowLog',
             'screenMonitorLog', 'screenMonitorStopLog', 'clientSnapShotLog', 'snapshotMonitorLog']
-            .forEach(fn => { if (typeof PAGE_WIN[fn] === 'function') { PAGE_WIN[fn] = function () {}; log(`已禁用函数：${fn}`); } });
-        if (PAGE_WIN.jsBridge && PAGE_WIN.jsBridge.unbind) {
-            try { PAGE_WIN.jsBridge.unbind('CLIENT_WEB_LIFECYCLE'); PAGE_WIN.jsBridge.unbind('CLIENT_SCREEN_MONITOR'); } catch (_) {}
+            .forEach(fn => {
+                let current = undefined;
+                try { current = PAGE_WIN[fn]; } catch (_) {}
+                if (current === noops[fn]) return;
+                if (typeof current !== 'function') return;
+                if (!noops[fn]) noops[fn] = function () {};
+                try { PAGE_WIN[fn] = noops[fn]; } catch (_) {}
+                if (PAGE_WIN[fn] === noops[fn] && firstApply) log(`已禁用函数：${fn}`);
+            });
+        const bridge = runtime.bridge || getJsBridgeCandidate();
+        if (bridge && typeof bridge.unbind === 'function') {
+            try {
+                bridge.unbind('CLIENT_WEB_LIFECYCLE');
+                bridge.unbind('CLIENT_SCREEN_MONITOR');
+            } catch (_) {}
         }
         try {
             Object.defineProperty(document, 'hidden', { value: false, configurable: true });
@@ -1798,23 +2508,24 @@
             document.addEventListener('visibilitychange', block, true);
             PAGE_WIN.addEventListener('blur', block, true);
             PAGE_WIN.addEventListener('focus', block, true);
-            PAGE_WIN.onbeforeunload = null;
         }
+        try { PAGE_WIN.onbeforeunload = null; } catch (_) {}
         runtime.proctoringBypassed = true;
         runtime.proctorWaiting = false;
-        log('防监控绕过已启用');
-        reportStateToTop();
-        if (IS_TOP && !uiState.collapsed) renderBody();
+        if (firstApply) {
+            log('防监控绕过已启用（切题/重渲染后自动重应用）');
+            reportStateToTop();
+            if (IS_TOP && !uiState.collapsed) renderBody();
+        }
         return true;
     }
 
     function bypassProctoring(force) {
-        if (runtime.proctoringBypassed) { reportStateToTop(); if (IS_TOP) renderBody(); return true; }
         if (!isExamPage() && !force) { runtime.proctorWaiting = true; log('当前不在答题页，已进入待命状态'); return false; }
         return applyProctoringBypassNow();
     }
 
-    function watchExamPage() { if (!runtime.proctoringBypassed && isExamPage()) applyProctoringBypassNow(); }
+    function watchExamPage() { if (isExamPage()) applyProctoringBypassNow(); }
 
     // ============================================================
     // 9. Shadow DOM UI
@@ -1879,7 +2590,7 @@
         panel.className = 'panel hidden';
         panel.innerHTML = `
             <div class="header" id="panel-header">
-                <span class="title">⚙ 考试辅助 v4.3</span>
+                <span class="title">⚙ 考试辅助 v4.4</span>
                 <button class="close-btn" id="panel-close">✕</button>
             </div>
             <div class="tabs">
@@ -2177,7 +2888,7 @@
         } else {
             body.innerHTML = `
                 <div class="about-text">
-                    <strong>学习通考试辅助 v4.3</strong><br>
+                    <strong>学习通考试辅助 v4.4</strong><br>
                     • <strong>真实端侧签名</strong>：内置 APK 私钥，按 RSA-1024/SHA-256 生成 <code>paramToken</code>，并用当前会话 <code>cid/sc</code> 计算 <code>signToken</code>；<br>
                     • <strong>SSO 凭据</strong>：按当前登录会话换取 <code>cid/sc</code>，检测到会话变化后自动重取；<br>
                     • <strong>Android 7.0.6 UA</strong>：使用 <code>10997/343</code>、<code>@Kalimdor</code> 与 <code>schild</code> 算法生成伪装 UA；<br>
@@ -2199,6 +2910,14 @@
     installAriaCleaner();         // 清理 aria-hidden 警告
     hookNetworkForParams();
 
+    function maintainPageHooks() {
+        if (!getPageHelper()) injectPageContextHelper();
+        ensureCaptchaHook();
+        ensureJsBridgeHooksNow();
+        ensureVersionBypassHooked();
+        if (isExamPage()) applyProctoringBypassNow();
+    }
+
     function boot() {
         if (IS_TOP) preloadCredentials();
         getExamParams(false);
@@ -2210,8 +2929,8 @@
 
         bypassAppVersionCheck(false);
 
-        if (isExamPage()) applyProctoringBypassNow();
-        else { setTimeout(watchExamPage, 1500); setInterval(watchExamPage, 2000); }
+        maintainPageHooks();
+        setInterval(maintainPageHooks, 500);
 
         let scanCount = 0;
         const scanTimer = setInterval(() => {
@@ -2235,13 +2954,24 @@
     }
 
     let lastUrl = location.href;
-    new MutationObserver(() => {
-        if (location.href !== lastUrl) {
-            lastUrl = location.href;
-            getExamParams(true);
-            maybeRefreshCredentialsForSession();
-            if (IS_TOP && !uiState.collapsed) renderBody();
-            if (isExamPage()) applyProctoringBypassNow();
-        }
-    }).observe(document, { subtree: true, childList: true });
+    let refreshScheduled = false;
+    function schedulePageRefresh() {
+        if (refreshScheduled) return;
+        refreshScheduled = true;
+        setTimeout(function () {
+            refreshScheduled = false;
+            maintainPageHooks();
+            if (location.href !== lastUrl) {
+                lastUrl = location.href;
+                getExamParams(true);
+                maybeRefreshCredentialsForSession();
+                if (IS_TOP && !uiState.collapsed) renderBody();
+            }
+        }, 120);
+    }
+    new MutationObserver(schedulePageRefresh).observe(document, { subtree: true, childList: true });
+    ['popstate', 'hashchange'].forEach(function (evt) {
+        try { PAGE_WIN.addEventListener(evt, schedulePageRefresh, true); } catch (_) {}
+        try { window.addEventListener(evt, schedulePageRefresh, true); } catch (_) {}
+    });
 })();
