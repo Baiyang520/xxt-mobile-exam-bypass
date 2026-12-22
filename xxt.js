@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.1)
+// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.2)
 // @namespace    http://tampermonkey.net/
-// @version      4.1
+// @version      4.2
 // @description  整合反调试+验证码回调+JSBridge Hook+版本绕过+绕过输入法检测，自动抓取参数生成手机端 task-exam 网址，带可拖动悬浮球 UI
-// @author       -
+// @author       Baiyang521
 // @match        *://*.chaoxing.com/*
 // @match        *://*.xuexi365.com/*
 // @match        *://*.zhihuishu.com/*
@@ -57,6 +57,7 @@
     PAGE_WIN.__CX_EXAM_HELPER_LOADED__ = true;
 
     const IS_TOP = PAGE_WIN.top === PAGE_WIN.self;
+    installUASpoof();   // UA 伪装：让服务端识别为学习通手机端（尽早执行）
 
     // ============================================================
     // 0. 配置与状态
@@ -138,6 +139,38 @@
     }
 
     // ============================================================
+    // 0. UA 伪装（学习通手机端 UA，服务端据此判断是否允许参加，参考 chaoxing_pc_ua）
+    // ============================================================
+    function installUASpoof() {
+        if (PAGE_WIN.__CX_UA_SPOOFED__) return;
+        PAGE_WIN.__CX_UA_SPOOFED__ = true;
+        var ua = 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1 com.ssreader.ChaoXingStudy/ChaoXingStudy_3_6.7.1_ios_phone';
+        var nav = PAGE_WIN.navigator;
+        function def(target, prop, getter) {
+            try { Object.defineProperty(target, prop, { get: getter, configurable: true }); return true; }
+            catch (e) { return false; }
+        }
+        def(nav, 'userAgent', function () { return ua; });
+        def(nav, 'appVersion', function () { return ua.replace('Mozilla/', ''); });
+        def(nav, 'platform', function () { return 'iPhone'; });
+        def(nav, 'vendor', function () { return 'Apple Computer, Inc.'; });
+        def(nav, 'maxTouchPoints', function () { return 5; });
+        def(Navigator.prototype, 'userAgent', function () { return ua; });
+        def(nav, 'ua', function () { return ua; });
+        try {
+            var ud = nav.userAgentData;
+            if (ud) {
+                def(ud, 'mobile', function () { return true; });
+                def(ud, 'platform', function () { return 'iPhone'; });
+                def(ud, 'platforms', function () { return ['iPhone']; });
+                def(ud, 'brands', function () { return [{ brand: 'Mobile Safari', version: '17.5' }, { brand: 'ChaoXingStudy', version: '3.6.7.1' }]; });
+                def(ud, 'fullVersionList', function () { return [{ brand: 'Mobile Safari', version: '17.5' }, { brand: 'ChaoXingStudy', version: '3.6.7.1' }]; });
+            }
+        } catch (e) {}
+        console.log('[学习通辅助] UA 伪装已启用（学习通手机端）');
+    }
+
+    // ============================================================
     // 1. 禁用反调试
     // ============================================================
     function installAntiDebugExact() {
@@ -159,12 +192,27 @@
             PAGE_WIN.Function = PatchedFunction;
         } catch (e) {}
 
+        function isPureDebuggerFn(fn) {
+            if (typeof fn !== 'function') return false;
+            var s;
+            try { s = fn.toString(); } catch (e) { return false; }
+            s = s.trim()
+                .replace(/^\s*async\s*/, '')
+                .replace(/^\s*function\b[^{]*\{/, '')
+                .replace(/^\(?[^)]*\)?\s*=>\s*\{?/, '')
+                .replace(/\}\s*$/, '')
+                .replace(/["']use strict["']/gi, '')
+                .replace(/[^a-zA-Z_$]+/g, ' ')
+                .replace(/\s+/g, ' ')
+                .trim()
+                .toLowerCase();
+            return s === 'debugger' || /^(debugger\s*)+$/.test(s);
+        }
+
         try {
             var _setInterval = PAGE_WIN.setInterval;
             PAGE_WIN.setInterval = function (fn, time) {
-                if (typeof fn === 'function' && fn.toString().includes('debugger')) {
-                    return null;
-                }
+                if (isPureDebuggerFn(fn)) return null;
                 return _setInterval.apply(this, arguments);
             };
         } catch (e) {}
@@ -172,9 +220,7 @@
         try {
             var _setTimeout = PAGE_WIN.setTimeout;
             PAGE_WIN.setTimeout = function (fn, time) {
-                if (typeof fn === 'function' && fn.toString().includes('debugger')) {
-                    return null;
-                }
+                if (isPureDebuggerFn(fn)) return null;
                 return _setTimeout.apply(this, arguments);
             };
         } catch (e) {}
@@ -1073,7 +1119,7 @@
         } else {
             body.innerHTML = `
                 <div class="about-text">
-                    <strong>学习通考试辅助 v4.1</strong><br>
+                    <strong>学习通考试辅助 v4.2</strong><br>
                     • 新增<strong>绕过输入法检测</strong>：拦截 <code>CLIENT_LIMIT_KEYBOARD</code> 与 <code>CLIENT_SCREEN_MONITOR_STATUS</code> 回包，统一规整为通过值，并包裹 <code>bind</code> 主动补发 <code>{result:1}</code>；<br>
                     • 已整合禁用反调试、验证码回调、JSBridge Hook、APP 版本绕过；<br>
                     • 自动抓取参数生成手机端 <code>task-exam</code> 网址。
