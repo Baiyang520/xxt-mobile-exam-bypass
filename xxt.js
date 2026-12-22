@@ -1,9 +1,9 @@
 // ==UserScript==
-// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.2)
+// @name         学习通手机考试参数自动获取 + UI 控制面板 (v4.1)
 // @namespace    http://tampermonkey.net/
-// @version      4.2
-// @description  按可用脚本修复验证码回调、JSBridge Hook 与版本绕过，支持输入法检测绕过、自动抓取参数生成手机端 task-exam 网址
-// @author       Baiyang521
+// @version      4.1
+// @description  整合反调试+验证码回调+JSBridge Hook+版本绕过+绕过输入法检测，自动抓取参数生成手机端 task-exam 网址，带可拖动悬浮球 UI
+// @author       -
 // @match        *://*.chaoxing.com/*
 // @match        *://*.xuexi365.com/*
 // @match        *://*.zhihuishu.com/*
@@ -138,11 +138,11 @@
     }
 
     // ============================================================
-    // 1. 禁用反调试（严格按可用脚本）
+    // 1. 禁用反调试
     // ============================================================
-    (function installAntiDebug() {
-        if (PAGE_WIN.__CX_ANTI_DEBUG_DONE__) return;
-        PAGE_WIN.__CX_ANTI_DEBUG_DONE__ = true;
+    function installAntiDebugExact() {
+        if (PAGE_WIN.__CX_ANTI_DEBUG_EXACT__) return;
+        PAGE_WIN.__CX_ANTI_DEBUG_EXACT__ = true;
         runtime.antiDebugEnabled = true;
 
         try {
@@ -157,7 +157,7 @@
             };
             PatchedFunction.prototype = _Function.prototype;
             PAGE_WIN.Function = PatchedFunction;
-        } catch (_) {}
+        } catch (e) {}
 
         try {
             var _setInterval = PAGE_WIN.setInterval;
@@ -167,17 +167,28 @@
                 }
                 return _setInterval.apply(this, arguments);
             };
-        } catch (_) {}
+        } catch (e) {}
+
+        try {
+            var _setTimeout = PAGE_WIN.setTimeout;
+            PAGE_WIN.setTimeout = function (fn, time) {
+                if (typeof fn === 'function' && fn.toString().includes('debugger')) {
+                    return null;
+                }
+                return _setTimeout.apply(this, arguments);
+            };
+        } catch (e) {}
 
         log('反调试模块已启用');
-    })();
+    }
 
     // ============================================================
-    // 2. 验证码回调（严格按可用脚本）
+    // 2. 验证码回调
     // ============================================================
     function installCaptchaCallback() {
         PAGE_WIN.cx_captcha_function = function (data) {
             console.log('[验证码回调]', data);
+            log('[验证码回调] ' + JSON.stringify(data));
             if (data && data.result === true && data.extraData) {
                 try {
                     var extra = JSON.parse(data.extraData);
@@ -195,28 +206,31 @@
     }
 
     // ============================================================
-    // 3. JSBridge Hook + 输入法检测绕过
+    // 3. 绕过输入法检测 (CLIENT_LIMIT_KEYBOARD + CLIENT_SCREEN_MONITOR_STATUS)
     // ============================================================
     function isExamOrTargetPage() {
         return (
             location.href.includes('exam-ans') ||
+            location.href.includes('exam/test') ||
             location.href.includes('task-exam') ||
             document.querySelector('.exam-content, .question-item, #examPaper, .questionLi, .TiMu') !== null
         );
     }
 
-    function patchInputMethodOnBridge(bridge) {
-        if (!bridge || typeof bridge !== 'object' || bridge.__cxLimitPatched) return;
-        bridge.__cxLimitPatched = true;
+    function patchBridgeForInputMethod(bridge) {
+        if (!bridge || typeof bridge !== 'object' || bridge.__limitKeyboardPatched) return;
+        bridge.__limitKeyboardPatched = true;
 
+        // 3.1 拦截 trigger：凡是对 CLIENT_LIMIT_KEYBOARD / CLIENT_SCREEN_MONITOR_STATUS 的回包，规整为通过值
         var origTrigger = bridge.trigger;
         if (typeof origTrigger === 'function') {
             bridge.trigger = function (name, payload) {
                 if (isExamOrTargetPage() && payload && typeof payload === 'object') {
                     if (name === 'CLIENT_LIMIT_KEYBOARD') {
-                        payload = Object.assign({}, payload, { result: 1, success: true });
+                        payload = Object.assign({}, payload, { result: 1 });
                         log('输入法检测回包已规整为 result=1');
-                    } else if (name === 'CLIENT_SCREEN_MONITOR_STATUS') {
+                    }
+                    if (name === 'CLIENT_SCREEN_MONITOR_STATUS') {
                         payload = Object.assign({}, payload, { result: 1, status: 1 });
                         log('录屏状态回包已规整为 result=1, status=1');
                     }
@@ -225,48 +239,74 @@
             };
         }
 
+        // 3.2 包裹 bind：页面注册 CLIENT_LIMIT_KEYBOARD 回调后，主动补发一次通过值
         var origBind = bridge.bind;
         if (typeof origBind === 'function') {
             bridge.bind = function (name, callback) {
                 var ret = origBind.apply(this, arguments);
-                if (isExamOrTargetPage() && name === 'CLIENT_LIMIT_KEYBOARD') {
+                if (isExamOrTargetPage() && name === 'CLIENT_LIMIT_KEYBOARD' && typeof origTrigger === 'function') {
                     var self = this;
                     setTimeout(function () {
                         try {
-                            if (typeof bridge.trigger === 'function') {
-                                bridge.trigger(name, { result: 1, success: true });
-                            }
-                        } catch (_) {}
+                            origTrigger.call(self, name, { result: 1 });
+                            log('已在 bind 后主动补发 CLIENT_LIMIT_KEYBOARD 通过值');
+                        } catch (e) {}
                     }, 0);
                 }
                 return ret;
             };
         }
+    }
+
+    function installInputMethodBypass() {
+        if (PAGE_WIN.__CX_INPUT_METHOD_BYPASS__) return;
+        PAGE_WIN.__CX_INPUT_METHOD_BYPASS__ = true;
+
+        // 尝试立即 patch 现有的桥
+        patchBridgeForInputMethod(PAGE_WIN.jsBridge);
+        patchBridgeForInputMethod(PAGE_WIN.androidjsbridge);
+
+        // 轮询等待桥对象挂载（document-start 时可能尚未创建）
+        var tick = function () {
+            patchBridgeForInputMethod(PAGE_WIN.jsBridge);
+            patchBridgeForInputMethod(PAGE_WIN.androidjsbridge);
+        };
+        tick();
+        var timer = setInterval(tick, 200);
+        setTimeout(function () { clearInterval(timer); }, 30000);
+
+        // 如果后续 JS 重新赋值了 jsBridge，通过属性拦截再次 patch
+        try {
+            var currentBridge = PAGE_WIN.jsBridge;
+            Object.defineProperty(PAGE_WIN, 'jsBridge', {
+                configurable: true,
+                enumerable: true,
+                get() { return currentBridge; },
+                set(val) {
+                    currentBridge = val;
+                    if (val && typeof val === 'object') {
+                        patchBridgeForInputMethod(val);
+                    }
+                }
+            });
+        } catch (e) {}
 
         runtime.inputMethodBypassed = true;
         reportStateToTop();
+        log('输入法检测绕过模块已安装（仅考试页生效）');
     }
 
-    function hookJsBridgeExact(bridge) {
-        if (!bridge || typeof bridge !== 'object') return;
-        if (bridge.__cxPostHooked) return;
+    // ============================================================
+    // 4. JSBridge Hook（核心：postNotification -> trigger）
+    // ============================================================
+    function hookJsBridgeInstance(bridge) {
+        if (!bridge || typeof bridge !== 'object' || bridge.__cxExactHooked) return;
+        bridge.__cxExactHooked = true;
 
-        // 必须等 postNotification 和 trigger 都存在再接管
-        if (typeof bridge.postNotification !== 'function' || typeof bridge.trigger !== 'function') {
-            return;
-        }
-
-        bridge.__cxPostHooked = true;
-
-        // 输入法/录屏状态绕过
-        patchInputMethodOnBridge(bridge);
+        // 先做输入法检测的 patch，避免后续覆盖 trigger/bind 时丢失
+        patchBridgeForInputMethod(bridge);
 
         var fakeDeviceId = 'IMEI_' + Math.random().toString(36).substr(2, 16).toUpperCase();
-
-        // 保存原方法引用（与可用脚本一致）
-        try {
-            var originalPost = bridge.postNotification.bind(bridge);
-        } catch (_) {}
 
         bridge.postNotification = function (name, userInfo) {
             console.log('[发送]', name, userInfo);
@@ -297,6 +337,7 @@
                 } else if (name === 'CLIENT_CHECK_URL_TYPE') {
                     response = { success: true, result: 0, type: 0 };
                 } else if (name === 'CLIENT_LIMIT_KEYBOARD') {
+                    // 直接返回通过值，避免页面显示「考试需选择使用学习通输入法」
                     response = { result: 1, success: true };
                 }
 
@@ -304,11 +345,11 @@
                 log('[响应] ' + name + ' result=' + response.result);
 
                 try {
-                    // 使用当前全局 jsBridge.trigger，和可用脚本保持一致
-                    var targetBridge = PAGE_WIN.jsBridge || bridge;
-                    targetBridge.trigger(name, response);
+                    bridge.trigger(name, response);
                 } catch (e) {
-                    try { bridge.trigger(name, response); } catch (_) {}
+                    if (PAGE_WIN.jsBridge && typeof PAGE_WIN.jsBridge.trigger === 'function') {
+                        PAGE_WIN.jsBridge.trigger(name, response);
+                    }
                 }
             }, 100);
         };
@@ -327,45 +368,34 @@
         if (PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__) return;
         PAGE_WIN.__CX_JSBRIDGE_EXACT_INSTALLED__ = true;
 
-        var currentBridge = PAGE_WIN.jsBridge;
-        if (currentBridge) hookJsBridgeExact(currentBridge);
+        var current = PAGE_WIN.jsBridge;
+        if (current) hookJsBridgeInstance(current);
 
         try {
             Object.defineProperty(PAGE_WIN, 'jsBridge', {
                 configurable: true,
                 enumerable: true,
-                get() { return currentBridge; },
+                get() { return current; },
                 set(val) {
-                    currentBridge = val;
+                    current = val;
                     if (val && typeof val === 'object') {
-                        hookJsBridgeExact(val);
+                        hookJsBridgeInstance(val);
                     }
                 }
             });
-        } catch (_) {}
+        } catch (e) {}
 
-        // 轮询等待 CXJSBridge 初始化完成（确保 setDevice / trigger / postNotification 都就绪）
         var poll = setInterval(function () {
-            var b = PAGE_WIN.jsBridge;
-            if (b && typeof b === 'object') {
-                if (typeof b.setDevice === 'function' && !b.__cxDeviceSetOnce) {
-                    b.__cxDeviceSetOnce = true;
-                    try { b.setDevice('ios'); } catch (_) {}
-                }
-                if (!b.__cxPostHooked && typeof b.postNotification === 'function' && typeof b.trigger === 'function') {
-                    currentBridge = b;
-                    hookJsBridgeExact(b);
-                }
-                if (!b.__cxLimitPatched && typeof b.trigger === 'function' && typeof b.bind === 'function') {
-                    patchInputMethodOnBridge(b);
-                }
+            if (PAGE_WIN.jsBridge && !PAGE_WIN.jsBridge.__cxExactHooked) {
+                current = PAGE_WIN.jsBridge;
+                hookJsBridgeInstance(current);
             }
         }, 100);
         setTimeout(function () { clearInterval(poll); }, 30000);
     }
 
     // ============================================================
-    // 4. APP 版本检测绕过（严格按可用脚本）
+    // 5. APP 版本检测绕过
     // ============================================================
     function sanitizeAriaHidden(target) {
         if (!target || target.nodeType !== 1) return;
@@ -447,7 +477,7 @@
     }
 
     // ============================================================
-    // 5. 参数获取
+    // 6. 参数获取
     // ============================================================
     const PARAM_KEYS = ['courseId', 'classId', 'cpi', 'enc', 'openc', 'taskrefId'];
 
@@ -605,7 +635,7 @@
     }
 
     // ============================================================
-    // 6. 拼接手机端 task-exam 网址
+    // 7. 拼接手机端 task-exam 网址
     // ============================================================
     function buildExamUrl() {
         const p = getExamParams(true);
@@ -698,11 +728,11 @@
     }
 
     // ============================================================
-    // 7. 防监控绕过（仅真正答题页 exam-ans 触发，不在入口页干扰）
+    // 8. 防监控绕过
     // ============================================================
-    function isRealExamAnswerPage() {
+    function isExamPage() {
         return (
-            location.href.includes('exam-ans') ||
+            location.href.includes('exam-ans') || location.href.includes('exam/test') ||
             document.querySelector('.exam-content, .question-item, #examPaper, .questionLi, .TiMu') !== null
         );
     }
@@ -749,14 +779,14 @@
 
     function bypassProctoring(force) {
         if (runtime.proctoringBypassed) { reportStateToTop(); if (IS_TOP) renderBody(); return true; }
-        if (!isRealExamAnswerPage() && !force) { runtime.proctorWaiting = true; log('当前不在答题页，已进入待命状态'); return false; }
+        if (!isExamPage() && !force) { runtime.proctorWaiting = true; log('当前不在答题页，已进入待命状态'); return false; }
         return applyProctoringBypassNow();
     }
 
-    function watchExamPage() { if (!runtime.proctoringBypassed && isRealExamAnswerPage()) applyProctoringBypassNow(); }
+    function watchExamPage() { if (!runtime.proctoringBypassed && isExamPage()) applyProctoringBypassNow(); }
 
     // ============================================================
-    // 8. Shadow DOM UI
+    // 9. Shadow DOM UI
     // ============================================================
     let uiRefs = {};
     let hostEl = null;
@@ -961,7 +991,7 @@
     }
 
     // ============================================================
-    // 9. 面板内容渲染
+    // 10. 面板内容渲染
     // ============================================================
     function renderBody() {
         if (!IS_TOP || !uiRefs.body) return;
@@ -1043,21 +1073,23 @@
         } else {
             body.innerHTML = `
                 <div class="about-text">
-                    <strong>学习通考试辅助 v4.2</strong><br>
-                    • 严格按可用脚本修复：反调试、<code>cx_captcha_function</code>、<code>jsBridge.postNotification</code> + <code>setDevice('ios')</code> + <code>trigger</code>、<code>confirmEnterPop</code> / <code>#start</code>；<br>
-                    • 入口页不再误触发防监控；<br>
-                    • 保留输入法检测绕过与手机端 <code>task-exam</code> 网址生成。
+                    <strong>学习通考试辅助 v4.1</strong><br>
+                    • 新增<strong>绕过输入法检测</strong>：拦截 <code>CLIENT_LIMIT_KEYBOARD</code> 与 <code>CLIENT_SCREEN_MONITOR_STATUS</code> 回包，统一规整为通过值，并包裹 <code>bind</code> 主动补发 <code>{result:1}</code>；<br>
+                    • 已整合禁用反调试、验证码回调、JSBridge Hook、APP 版本绕过；<br>
+                    • 自动抓取参数生成手机端 <code>task-exam</code> 网址。
                 </div>
             `;
         }
     }
 
     // ============================================================
-    // 10. 启动流程
+    // 11. 启动流程
     // ============================================================
-    installCaptchaCallback();     // 验证码回调
-    installJsBridgeHookExact();   // JSBridge Hook（等待完整初始化后再接管）
-    installAriaCleaner();         // 清理 #start 的 aria-hidden
+    installAntiDebugExact();      // 1. 禁用反调试
+    installCaptchaCallback();     // 2. 验证码回调
+    installInputMethodBypass();   // 3. 绕过输入法检测（尽早）
+    installJsBridgeHookExact();   // 4. JSBridge Hook
+    installAriaCleaner();         // 清理 aria-hidden 警告
     hookNetworkForParams();
 
     function boot() {
@@ -1070,7 +1102,7 @@
 
         bypassAppVersionCheck(false);
 
-        if (isRealExamAnswerPage()) applyProctoringBypassNow();
+        if (isExamPage()) applyProctoringBypassNow();
         else { setTimeout(watchExamPage, 1500); setInterval(watchExamPage, 2000); }
 
         let scanCount = 0;
@@ -1098,7 +1130,7 @@
             lastUrl = location.href;
             getExamParams(true);
             if (IS_TOP && !uiState.collapsed) renderBody();
-            if (isRealExamAnswerPage()) applyProctoringBypassNow();
+            if (isExamPage()) applyProctoringBypassNow();
         }
     }).observe(document, { subtree: true, childList: true });
 })();
