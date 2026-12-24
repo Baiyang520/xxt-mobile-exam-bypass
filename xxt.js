@@ -1519,8 +1519,10 @@
 
     function emitBridgeResponse(bridge, name, response, attempt) {
         attempt = attempt || 0;
-        console.log('[响应]', name, response);
-        log('[响应] ' + name + ' result=' + (response && response.result != null ? response.result : 'ok'));
+        if (attempt === 0) {
+            console.log('[响应]', name, response);
+            log('[响应] ' + name + ' result=' + (response && response.result != null ? response.result : 'ok'));
+        }
         const targets = [];
         const candidates = [
             bridge,
@@ -1541,6 +1543,20 @@
                 log('[响应] 未找到 trigger，无法回调 ' + name);
             }
             return;
+        }
+        if (name === 'CLIENT_FORM_SIGN') {
+            const primary = targets[0];
+            let callbackDictKnown = false;
+            try {
+                callbackDictKnown = !!(primary && primary.callbackDict && typeof primary.callbackDict === 'object');
+            } catch (_) {}
+            if (callbackDictKnown && !bridgeHasCallback(primary, 'CLIENT_FORM_SIGN')) {
+                ensureSignCallbackReady(primary);
+                if (!bridgeHasCallback(primary, 'CLIENT_FORM_SIGN') && attempt < 20) {
+                    setTimeout(function () { emitBridgeResponse(bridge, name, response, attempt + 1); }, 80);
+                    return;
+                }
+            }
         }
         try {
             targets[0].trigger(name, response);
@@ -1847,6 +1863,103 @@
     // ============================================================
     // 4. JSBridge Hook（核心：postNotification -> trigger）
     // ============================================================
+    function bridgeHasCallback(bridge, name) {
+        try {
+            const dict = bridge && bridge.callbackDict;
+            const list = dict && dict[name];
+            if (!list) return false;
+            return typeof list.length === 'number' ? list.length > 0 : true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function deferBridgeReadyUntilDom(bridge) {
+        if (!bridge) return;
+        try {
+            if (bridge.__cxReadyDomWaitInstalled === true) return;
+            bridge.__cxReadyDomWaitInstalled = true;
+        } catch (_) {}
+        const retry = function () {
+            try { bridge.__cxReadyDomWaitInstalled = false; } catch (_) {}
+            hookJsBridgeInstance(bridge);
+        };
+        try { document.addEventListener('DOMContentLoaded', retry, { once: true }); } catch (_) {}
+        try { PAGE_WIN.addEventListener('load', retry, { once: true }); } catch (_) {}
+    }
+
+    function invokeBridgeReadyWhenSafe(bridge) {
+        if (!bridge) return false;
+        let readyFn = null;
+        try { readyFn = getPageBinding('_jsBridgeReady'); } catch (_) {}
+        if (typeof readyFn !== 'function') return false;
+
+        let loading = false;
+        try { loading = document.readyState === 'loading'; } catch (_) { loading = true; }
+        if (loading) {
+            deferBridgeReadyUntilDom(bridge);
+            return false;
+        }
+
+        const attempts = Number(bridge.__cxReadyAttempts) || 0;
+        const lastAttemptAt = Number(bridge.__cxReadyLastAttemptAt) || 0;
+        const now = Date.now();
+        const minGap = attempts >= 3 ? 1000 : 300;
+        if (attempts > 0 && now - lastAttemptAt < minGap) return false;
+        try {
+            bridge.__cxReadyAttempts = attempts + 1;
+            bridge.__cxReadyLastAttemptAt = now;
+        } catch (_) {}
+
+        let origSetDevice = null;
+        try { origSetDevice = bridge.__cxOrigSetDevice; } catch (_) {}
+        try {
+            if (typeof origSetDevice === 'function') {
+                origSetDevice.call(bridge, 'android');
+            } else if (typeof bridge.setDevice === 'function' && bridge.setDevice !== bridge.__cxSetDeviceWrapper) {
+                bridge.setDevice('android');
+            } else {
+                try { bridge.device = 'android'; } catch (_) {}
+                try { bridge.isReady = true; } catch (_) {}
+                readyFn.call(PAGE_WIN);
+            }
+        } catch (_) {}
+        try { bridge.device = 'android'; } catch (_) {}
+        try { bridge.isReady = true; } catch (_) {}
+
+        const signBound = bridgeHasCallback(bridge, 'CLIENT_FORM_SIGN');
+        let callbackDictKnown = false;
+        try {
+            callbackDictKnown = !!(bridge.callbackDict && typeof bridge.callbackDict === 'object');
+        } catch (_) {}
+        if (signBound || !callbackDictKnown) {
+            try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
+        } else if (typeof isExamPage === 'function' && isExamPage()) {
+            if (attempts + 1 >= 4) {
+                try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
+                log('_jsBridgeReady 已执行但未绑定 CLIENT_FORM_SIGN，将在首次签名请求时继续兜底');
+            }
+        } else {
+            try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
+        }
+        return signBound;
+    }
+
+    function ensureSignCallbackReady(bridge) {
+        if (!bridge) return false;
+        let callbackDictKnown = false;
+        try {
+            callbackDictKnown = !!(bridge.callbackDict && typeof bridge.callbackDict === 'object');
+        } catch (_) {}
+        if (!callbackDictKnown || bridgeHasCallback(bridge, 'CLIENT_FORM_SIGN')) return true;
+        try {
+            if (bridge.__cxSignFallbackTried === true) return false;
+            bridge.__cxSignFallbackTried = true;
+        } catch (_) {}
+        try { invokeBridgeReadyWhenSafe(bridge); } catch (_) {}
+        return bridgeHasCallback(bridge, 'CLIENT_FORM_SIGN');
+    }
+
     function hookJsBridgeInstance(bridge) {
         if (!bridge || (typeof bridge !== 'object' && typeof bridge !== 'function')) return false;
 
@@ -1933,15 +2046,16 @@
             if (typeof currentSetDevice === 'function' && currentSetDevice !== bridge.__cxSetDeviceWrapper) {
                 const origSetDevice = currentSetDevice;
                 const setDeviceWrapper = function () {
-                    let readyAvailable = false;
-                    try { readyAvailable = typeof getPageBinding('_jsBridgeReady') === 'function'; } catch (_) {}
-                    let result;
-                    try { result = origSetDevice.call(this, 'android'); } catch (_) {}
                     try { this.device = 'android'; } catch (_) {}
-                    if (readyAvailable) {
-                        try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
+                    try { this.isReady = true; } catch (_) {}
+                    if (bridge.__cxReadyCallbackInvoked === true) return undefined;
+                    let loading = false;
+                    try { loading = document.readyState === 'loading'; } catch (_) { loading = true; }
+                    if (loading) {
+                        deferBridgeReadyUntilDom(bridge);
+                        return undefined;
                     }
-                    return result;
+                    return invokeBridgeReadyWhenSafe(bridge);
                 };
                 setDeviceWrapper.__cxOrig = origSetDevice;
                 bridge.setDevice = setDeviceWrapper;
@@ -1950,16 +2064,12 @@
                     bridge.__cxOrigSetDevice = origSetDevice;
                 }
             }
-            let readyAvailable = false;
-            try { readyAvailable = typeof getPageBinding('_jsBridgeReady') === 'function'; } catch (_) {}
-            if (readyAvailable && typeof bridge.setDevice === 'function' && bridge.__cxReadyCallbackInvoked !== true) {
-                try { bridge.__cxReadyCallbackInvoked = true; } catch (_) {}
-                bridge.setDevice('android');
-            } else {
-                try {
-                    if (!bridge.isReady) bridge.isReady = true;
-                } catch (_) {}
+            if (bridge.__cxReadyCallbackInvoked !== true) {
+                invokeBridgeReadyWhenSafe(bridge);
             }
+            try {
+                if (!bridge.isReady) bridge.isReady = true;
+            } catch (_) {}
         } catch (_) {}
 
         const changed = runtime.bridge !== bridge || runtime.jsvBridgeHooked !== postHooked || bridge.__cxExactHooked !== true;
