@@ -294,8 +294,3 @@ node --check xxt.js
 - [qcxs/chaoxing - 超星学习通修改教程](https://qcxs.github.io/chaoxing/)
 - [JSBridge 原理分析](https://juejin.cn/post/6844903585268891662)
 
-## 分发限制
-
-本项目为私人研究项目，不开放源代码，也不提供公开下载或再分发许可。
-
-未经作者明确许可，不得复制、上传、转载、出售、打包分发 `xxt.js`、签名私钥或 `xxt/` 目录中的任何分析材料。
