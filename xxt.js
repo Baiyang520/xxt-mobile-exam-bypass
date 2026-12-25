@@ -4,6 +4,7 @@
 // @version      4.4
 // @description  真实端侧签名（RSA-1024/SHA-256）+ SSO 获取 cid/sc + Android 7.0.6 schild UA，整合反调试+验证码回调+JSBridge Hook+版本绕过+输入法检测绕过
 // @author       Baiyang521
+// @license      CC BY-NC-SA 4.0; https://creativecommons.org/licenses/by-nc-sa/4.0/
 // @match        *://*.chaoxing.com/*
 // @match        *://*.xuexi365.com/*
 // @match        *://*.zhihuishu.com/*
